@@ -55,26 +55,23 @@ class AnalyticsSettings(BaseSettings):
     daily_aggregation_hour: int = 2  # UTC hour to run daily aggregation (0-23)
 
 
-class PayosSettings(BaseSettings):
+class VietQrSettings(BaseSettings):
+    """VietQR.vn API access, its callback login and the receiving account."""
+
     model_config = SettingsConfigDict(extra="ignore")
 
     enabled: bool = False
-    client_id: str = ""
-    api_key: str = ""
-    checksum_key: str = ""
-    endpoint: str = "https://api-merchant.payos.vn"
-    return_url: str = ""
-    cancel_url: str = ""
-    order_expire_minutes: int = 15
-
-
-class VietQrSettings(BaseSettings):
-    """Receiving account for the static QR shown on manual bank transfers."""
-
-    model_config = SettingsConfigDict(extra="ignore")
-
-    bank_bin: str = ""
-    account_number: str = ""
+    # Sandbox by default; production is https://api.vietqr.org
+    endpoint: str = "https://dev.vietqr.org"
+    # Issued by VietQR.vn for calls we make to them.
+    username: str = ""
+    password: str = ""
+    # Chosen by us and given to VietQR.vn for calls they make to us.
+    callback_username: str = ""
+    callback_password: str = ""
+    # Receiving account, also used for the static QR on manual bank transfers.
+    bank_code: str = ""
+    bank_account: str = ""
     account_name: str = ""
 
 
@@ -156,8 +153,7 @@ class Settings(BaseSettings):
     # Analytics
     analytics: AnalyticsSettings = AnalyticsSettings()
 
-    # VietQR: payOS for confirmed payments, a static account for manual transfer
-    payos: PayosSettings = PayosSettings()
+    # VietQR.vn payments
     vietqr: VietQrSettings = VietQrSettings()
 
     # Public ecommerce checkout pricing

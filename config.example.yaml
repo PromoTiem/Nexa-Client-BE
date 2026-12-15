@@ -55,22 +55,19 @@ storage:
   presign_expiry_seconds: 900
   max_file_bytes: 10485760
 
-# VietQR via payOS (https://payos.vn). payOS has no sandbox: keys are live.
-# Register <client-be>/public/webhooks/payos as the channel's webhook URL.
-payos:
-  enabled: false
-  client_id: ""
-  api_key: ""
-  checksum_key: ""
-  endpoint: "https://api-merchant.payos.vn"
-  return_url: ""
-  cancel_url: ""
-  order_expire_minutes: 15
-
-# Static VietQR for "bank" orders. Transfers are confirmed by hand.
+# VietQR payments via VietQR.vn (https://api.vietqr.vn).
+# Give VietQR.vn <client-be>/public/webhooks/vietqr as the callback base URL,
+# together with callback_username and callback_password.
+# The receiving account is also used for the static QR of "bank" orders.
 vietqr:
-  bank_bin: ""
-  account_number: ""
+  enabled: false
+  endpoint: "https://dev.vietqr.org"  # production: https://api.vietqr.org
+  username: ""
+  password: ""
+  callback_username: ""
+  callback_password: ""
+  bank_code: ""
+  bank_account: ""
   account_name: ""
 
 # Public ecommerce checkout pricing.

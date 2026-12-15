@@ -1,5 +1,5 @@
 import secrets
-import time
+import string
 from urllib.parse import urlencode
 from uuid import uuid4
 
@@ -17,9 +17,9 @@ from app.application.services.public_submission_service import (
 )
 from app.config import Settings, get_settings
 from app.infrastructure.logging import get_logger
-from app.infrastructure.payos import PayosClient, PayosGatewayError
 from app.infrastructure.pocketbase.client import PocketBaseClient
 from app.infrastructure.pocketbase.filters import sanitize_filter_value
+from app.infrastructure.vietqr import VietQrClient, VietQrGatewayError
 from app.interface.dependencies import get_static_pocketbase_client
 from app.interface.dto.public_order import (
     PublicOrderCreateRequest,
@@ -37,44 +37,43 @@ logger = get_logger("public_orders")
 public_order_router = APIRouter(prefix="/public", tags=["Public Orders"])
 
 
-def get_payos_client() -> PayosClient:
-    return PayosClient()
+def get_vietqr_client() -> VietQrClient:
+    return VietQrClient()
 
 
-def payos_checkout_configured(settings: Settings) -> bool:
-    """payOS needs credentials and both pages it can send the shopper back to."""
-    payos = settings.payos
-    return bool(
-        payos.enabled
-        and payos.client_id
-        and payos.api_key
-        and payos.checksum_key
-        and payos.return_url
-        and payos.cancel_url
+def vietqr_checkout_configured(settings: Settings) -> bool:
+    """A QR payment needs our API login, VietQR's callback login and an account."""
+    config = settings.vietqr
+    return config.enabled and all(
+        (
+            config.username,
+            config.password,
+            config.callback_username,
+            config.callback_password,
+            config.bank_code,
+            config.bank_account,
+            config.account_name,
+        )
     )
 
 
-def new_order_code() -> int:
-    """Unique payOS ``orderCode``; stays within JavaScript's safe integer range."""
-    return int(time.time() * 1000) * 1000 + secrets.randbelow(1000)
-
-
-def transfer_content(order_code: int) -> str:
-    """Nine characters, the payOS limit for accounts not linked through it."""
-    return f"NX{order_code % 10**7:07d}"
+def new_payment_code() -> str:
+    """Unique code within VietQR.vn's 13-character ``orderId`` limit."""
+    alphabet = string.ascii_uppercase + string.digits
+    return "NX" + "".join(secrets.choice(alphabet) for _ in range(11))
 
 
 def static_qr_url(settings: Settings, amount: int, content: str) -> str | None:
     """VietQR image for a fixed account; nothing confirms this transfer."""
     account = settings.vietqr
-    if not (account.bank_bin and account.account_number):
+    if not (account.bank_code and account.bank_account):
         return None
     query = urlencode(
         {"amount": amount, "addInfo": content, "accountName": account.account_name}
     )
     return (
         "https://img.vietqr.io/image/"
-        f"{account.bank_bin}-{account.account_number}-compact2.png?{query}"
+        f"{account.bank_code}-{account.bank_account}-compact2.png?{query}"
     )
 
 
@@ -119,7 +118,7 @@ async def create_public_order(
     site_id: str,
     body: PublicOrderCreateRequest,
     pb: PocketBaseClient = Depends(get_static_pocketbase_client),
-    payos_client: PayosClient = Depends(get_payos_client),
+    vietqr_client: VietQrClient = Depends(get_vietqr_client),
     settings: Settings = Depends(get_settings),
 ) -> PublicOrderResponse:
     validate_id(site_id, "site_id")
@@ -199,7 +198,7 @@ async def create_public_order(
             status_code=422,
             detail=f"Unsupported payment method: {payment_method}",
         )
-    if payment_method == "vietqr" and not payos_checkout_configured(settings):
+    if payment_method == "vietqr" and not vietqr_checkout_configured(settings):
         logger.warning(
             "VietQR checkout is disabled or incomplete",
             extra={"site_id": site_id},
@@ -248,8 +247,7 @@ async def create_public_order(
         await pb.create_record("order_items", item_record)
 
     payment_id = f"pay_{uuid4().hex}"
-    order_code = new_order_code()
-    content = transfer_content(order_code)
+    order_code = new_payment_code()
     response = PublicOrderResponse(
         order_id=order_id,
         status="pending",
@@ -264,7 +262,7 @@ async def create_public_order(
     payment_record = {
         "payment_id": payment_id,
         "order_id": order_id,
-        "gateway": "payos" if payment_method == "vietqr" else payment_method,
+        "gateway": payment_method,
         "method": payment_method,
         "status": "pending",
         "amount": order_total,
@@ -272,18 +270,18 @@ async def create_public_order(
     }
 
     if payment_method == "vietqr":
-        payment_record["request_id"] = str(order_code)
+        payment_record["request_id"] = order_code
+        account = settings.vietqr
         try:
-            link = await payos_client.create_payment(
+            qr = await vietqr_client.create_qr(
                 order_code=order_code,
                 amount=order_total,
-                description=content,
-                return_url=settings.payos.return_url,
-                cancel_url=settings.payos.cancel_url,
-                expired_at=int(time.time()) + settings.payos.order_expire_minutes * 60,
+                bank_code=account.bank_code,
+                bank_account=account.bank_account,
+                account_name=account.account_name,
             )
-            if not link.get("checkoutUrl") or not link.get("qrCode"):
-                raise PayosGatewayError("payOS response has no checkout URL or QR")
+            if not qr.get("qrCode"):
+                raise VietQrGatewayError("VietQR response has no QR code")
         except Exception as exc:
             logger.error(
                 "VietQR payment initiation failed",
@@ -295,31 +293,34 @@ async def create_public_order(
                 order_id=order_id,
                 payment_record=payment_record,
             )
-            if not isinstance(exc, PayosGatewayError):
+            if not isinstance(exc, VietQrGatewayError):
                 raise
             raise HTTPException(
                 status_code=502,
                 detail="VietQR payment could not be initiated",
             ) from exc
 
-        payment_record["raw_payload"] = link
-        response.pay_url = link["checkoutUrl"]
-        response.qr_code = link["qrCode"]
-        response.bank_bin = link.get("bin")
-        response.account_number = link.get("accountNumber")
-        response.account_name = link.get("accountName")
-        response.transfer_content = content
+        payment_record["raw_payload"] = qr
+        response.pay_url = qr.get("qrLink")
+        response.qr_code = qr["qrCode"]
+        response.bank_code = qr.get("bankCode") or account.bank_code
+        # Some banks route the QR through a virtual account.
+        response.account_number = (
+            qr.get("vaAccount") or qr.get("bankAccount") or account.bank_account
+        )
+        response.account_name = qr.get("userBankName") or account.account_name
+        response.transfer_content = qr.get("content") or order_code
     else:
         payment_record["notes"] = f"Payment method: {payment_method.upper()}"
         if payment_method == "bank":
-            qr_url = static_qr_url(settings, order_total, content)
+            qr_url = static_qr_url(settings, order_total, order_code)
             if qr_url:
                 response.qr_code_url = qr_url
-                response.bank_bin = settings.vietqr.bank_bin
-                response.account_number = settings.vietqr.account_number
+                response.bank_code = settings.vietqr.bank_code
+                response.account_number = settings.vietqr.bank_account
                 response.account_name = settings.vietqr.account_name
-                response.transfer_content = content
-                payment_record["notes"] += f", content {content}"
+                response.transfer_content = order_code
+                payment_record["notes"] += f", content {order_code}"
 
     await pb.create_record("payments", payment_record)
     return response
@@ -348,7 +349,7 @@ async def get_public_order_status(
         if exc.status_code == 404:
             raise HTTPException(status_code=404, detail="Order not found") from exc
         raise
-    # Same read as the payOS webhook handler: the newest payment for the order.
+    # Same read as the VietQR callback: the newest payment for the order.
     payments = await pb.list_records(
         "payments", filter=order_filter, sort="-created_at", page=1, per_page=1
     )

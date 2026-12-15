@@ -11,16 +11,16 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from app.config import EcommerceSettings, PayosSettings, Settings, get_settings
-from app.infrastructure.payos import PayosClient, sign_data
+from app.config import EcommerceSettings, Settings, VietQrSettings, get_settings
 from app.infrastructure.rate_limits import get_limiter
+from app.infrastructure.vietqr import VietQrClient
 from app.interface.dependencies import get_static_pocketbase_client
 from app.interface.exception_handlers import register_exception_handlers
-from app.interface.routes.public_order import get_payos_client, public_order_router
-from app.interface.routes.webhooks_payos import payos_webhook_router
+from app.interface.routes.public_order import get_vietqr_client, public_order_router
+from app.interface.routes.webhooks_vietqr import vietqr_webhook_router
 from tests.fake_pocketbase import FakePocketBase
 
-CHECKSUM_KEY = "test-checksum-key"
+CALLBACK_AUTH = ("vietqr-caller", "s3cret-pass")
 SITE_ID = "site_alpha_123"
 OTHER_SITE = "site_beta_456"
 PII = ("Nguyen Van A", "0901234567", "guest@example.com", "123 Le Loi")
@@ -51,7 +51,7 @@ def payment(order_id: str, status: str, created_at: str) -> dict[str, Any]:
         "id": f"rec_pay_{order_id}_{created_at[-3:]}",
         "payment_id": f"pay_{order_id}_{created_at[-3:]}",
         "order_id": order_id,
-        "gateway": "payos",
+        "gateway": "vietqr",
         "method": "vietqr",
         "status": status,
         "amount": 720_000,
@@ -59,23 +59,25 @@ def payment(order_id: str, status: str, created_at: str) -> dict[str, Any]:
     }
 
 
-def build_app(pb: FakePocketBase, payos_client: Any = None) -> FastAPI:
+def build_app(pb: FakePocketBase, vietqr_client: Any = None) -> FastAPI:
     app = FastAPI()
     register_exception_handlers(app)
     app.include_router(public_order_router)
-    app.include_router(payos_webhook_router)
+    app.include_router(vietqr_webhook_router)
     app.dependency_overrides[get_static_pocketbase_client] = lambda: pb
-    if payos_client is not None:
-        app.dependency_overrides[get_payos_client] = lambda: payos_client
+    if vietqr_client is not None:
+        app.dependency_overrides[get_vietqr_client] = lambda: vietqr_client
     settings = Settings(
         rate_limit_storage_uri="memory://",
-        payos=PayosSettings(
+        vietqr=VietQrSettings(
             enabled=True,
-            client_id="client-1",
-            api_key="api-1",
-            checksum_key=CHECKSUM_KEY,
-            return_url="https://shop.test/checkout/success",
-            cancel_url="https://shop.test/checkout/cancel",
+            username="api-user",
+            password="api-pass",
+            callback_username=CALLBACK_AUTH[0],
+            callback_password=CALLBACK_AUTH[1],
+            bank_code="MB",
+            bank_account="0852240768",
+            account_name="NEXA SHOP",
         ),
         ecommerce=EcommerceSettings(
             prices={"p-ly-gom": 720_000}, free_shipping_threshold=0, shipping_fee=0
@@ -109,7 +111,7 @@ def assert_no_pii(response: httpx.Response) -> None:
         ("pending", [("pending", "001")], "pending", "pending"),
         ("pending", [], "pending", None),
         ("cancelled", [("failed", "001")], "cancelled", "failed"),
-        # A failed payOS webhook fails the payment but leaves the order pending.
+        # A failed gateway check fails the payment but leaves the order pending.
         ("pending", [("pending", "001"), ("failed", "002")], "failed", "failed"),
         # The webhook marks the payment completed before the order; both count as paid,
         # the same rule the webhook handler uses for idempotency.
@@ -217,47 +219,41 @@ async def _vietqr_checkout(pb: FakePocketBase, app: FastAPI) -> str:
     return response.json()["order_id"]
 
 
-def payos_client() -> AsyncMock:
-    client = AsyncMock(spec=PayosClient)
-    client.create_payment.return_value = {
-        "checkoutUrl": "https://pay.payos.test/web/link1",
-        "qrCode": "00020101021238EMVQR",
-    }
+def vietqr_client() -> AsyncMock:
+    client = AsyncMock(spec=VietQrClient)
+    client.create_qr.return_value = {"qrCode": "00020101021238EMVQR"}
     return client
 
 
-@pytest.mark.parametrize(
-    "code,expected_status,expected_payment",
-    [("00", "paid", "completed"), ("01", "failed", "failed")],
-)
-async def test_webhook_outcome_is_what_the_poll_reads(
-    code: str, expected_status: str, expected_payment: str
-) -> None:
+async def test_callback_is_what_the_poll_reads() -> None:
     pb = FakePocketBase(orders=[], order_items=[], payments=[], properties=[])
-    gateway = payos_client()
+    gateway = vietqr_client()
     app = build_app(pb, gateway)
     order_id = await _vietqr_checkout(pb, app)
 
     before = await get_status(app, order_id)
     assert before.json()["status"] == "pending"
 
-    data = {
-        "orderCode": gateway.create_payment.await_args.kwargs["order_code"],
-        "amount": 720_000,
-        "code": code,
-        "reference": "FT123",
-    }
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        webhook = await client.post(
-            "/public/webhooks/payos",
-            json={"data": data, "signature": sign_data(data, CHECKSUM_KEY)},
+        login = await client.post(
+            "/public/webhooks/vietqr/api/token_generate", auth=CALLBACK_AUTH
         )
-    assert webhook.status_code == 200, webhook.text
+        callback = await client.post(
+            "/public/webhooks/vietqr/bank/api/transaction-sync",
+            headers={"Authorization": f"Bearer {login.json()['access_token']}"},
+            json={
+                "orderId": gateway.create_qr.await_args.kwargs["order_code"],
+                "amount": 720_000,
+                "transType": "C",
+                "referencenumber": "FT123",
+            },
+        )
+    assert callback.status_code == 200, callback.text
 
     after = await get_status(app, order_id)
     assert after.status_code == 200
-    assert after.json()["status"] == expected_status
-    assert after.json()["payment_status"] == expected_payment
+    assert after.json()["status"] == "paid"
+    assert after.json()["payment_status"] == "completed"
     assert_no_pii(after)

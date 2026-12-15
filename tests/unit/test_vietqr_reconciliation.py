@@ -1,4 +1,4 @@
-"""Manual reconciliation asks payOS when a webhook never arrived."""
+"""Manual reconciliation asks VietQR.vn when a callback never arrived."""
 
 from typing import Any
 from unittest.mock import AsyncMock
@@ -6,7 +6,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.application.services.transactional_service import TransactionalService
-from app.infrastructure.payos import PayosClient, PayosGatewayError
+from app.config import Settings, VietQrSettings
+from app.infrastructure.vietqr import VietQrClient, VietQrGatewayError
 
 
 def order_store(status: str = "pending") -> AsyncMock:
@@ -27,14 +28,14 @@ def order_store(status: str = "pending") -> AsyncMock:
     return pb
 
 
-def payos_payment(**extra: Any) -> dict[str, Any]:
+def vietqr_payment(**extra: Any) -> dict[str, Any]:
     return {
         "id": "pay_rec",
         "order_id": "ORD-1",
-        "gateway": "payos",
+        "gateway": "vietqr",
         "method": "vietqr",
         "status": "pending",
-        "request_id": "42",
+        "request_id": "NX1",
         "amount": 50000,
         **extra,
     }
@@ -46,22 +47,35 @@ async def reconcile(
     service = TransactionalService()
     service._order_children = AsyncMock(return_value=payments)
     service.get_order = AsyncMock(return_value={"order_id": "ORD-1"})
-    return await service.reconcile_payos_payment(
-        pb, "token", "ORD-1", "user_1", payos_client=gateway
+    return await service.reconcile_vietqr_payment(
+        pb, "token", "ORD-1", "user_1", vietqr_client=gateway
     )
 
 
-def gateway_reporting(status: str, amount_paid: int = 0) -> AsyncMock:
-    gateway = AsyncMock(spec=PayosClient)
-    gateway.get_payment.return_value = {"status": status, "amountPaid": amount_paid}
+@pytest.fixture(autouse=True)
+def configured_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(vietqr=VietQrSettings(bank_account="0852240768"))
+    monkeypatch.setattr(
+        "app.application.services.transactional_service.get_settings",
+        lambda: settings,
+    )
+
+
+def gateway_reporting(*rows: tuple[int, int]) -> AsyncMock:
+    """``(status, amount)`` rows: 0 waiting, 1 paid, 2 expired."""
+    gateway = AsyncMock(spec=VietQrClient)
+    gateway.check_order.return_value = [
+        {"orderId": "NX1", "status": status, "amount": amount, "transType": "C"}
+        for status, amount in rows
+    ]
     return gateway
 
 
 @pytest.mark.asyncio
 async def test_paid_in_full_marks_payment_and_order() -> None:
-    pb, gateway = order_store(), gateway_reporting("PAID", 50000)
-    await reconcile(pb, [payos_payment()], gateway)
-    gateway.get_payment.assert_awaited_once_with(42)
+    pb, gateway = order_store(), gateway_reporting((2, 50000), (1, 50000))
+    await reconcile(pb, [vietqr_payment()], gateway)
+    gateway.check_order.assert_awaited_once_with("NX1", "0852240768")
     pb.update_record.assert_any_await(
         "payments",
         "pay_rec",
@@ -75,33 +89,27 @@ async def test_paid_in_full_marks_payment_and_order() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["CANCELLED", "EXPIRED", "FAILED"])
-async def test_dead_link_fails_payment_only(status: str) -> None:
+async def test_expired_qr_fails_payment_only() -> None:
     pb = order_store()
-    await reconcile(pb, [payos_payment()], gateway_reporting(status))
+    await reconcile(pb, [vietqr_payment()], gateway_reporting((2, 50000)))
     pb.update_record.assert_awaited_once_with(
         "payments", "pay_rec", {"status": "failed"}, token="token", user_id="user_1"
     )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "status,amount_paid",
-    [("PENDING", 0), ("PROCESSING", 0), ("UNDERPAID", 1000), ("PAID", 1000)],
-)
-async def test_unfinished_or_short_payment_changes_nothing(
-    status: str, amount_paid: int
-) -> None:
+@pytest.mark.parametrize("rows", [[], [(0, 50000)], [(1, 1000)], [(0, 1), (2, 1)]])
+async def test_unfinished_or_short_payment_changes_nothing(rows: list) -> None:
     pb = order_store()
-    await reconcile(pb, [payos_payment()], gateway_reporting(status, amount_paid))
+    await reconcile(pb, [vietqr_payment()], gateway_reporting(*rows))
     pb.update_record.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_gateway_error_changes_nothing() -> None:
-    pb, gateway = order_store(), AsyncMock(spec=PayosClient)
-    gateway.get_payment.side_effect = PayosGatewayError("down")
-    await reconcile(pb, [payos_payment()], gateway)
+    pb, gateway = order_store(), AsyncMock(spec=VietQrClient)
+    gateway.check_order.side_effect = VietQrGatewayError("down")
+    await reconcile(pb, [vietqr_payment()], gateway)
     pb.update_record.assert_not_called()
 
 
@@ -109,15 +117,15 @@ async def test_gateway_error_changes_nothing() -> None:
 @pytest.mark.parametrize(
     "order_status,payments",
     [
-        ("paid", [payos_payment()]),
+        ("paid", [vietqr_payment()]),
         ("pending", []),
-        ("pending", [payos_payment(gateway="cod", method="cod", request_id="")]),
+        ("pending", [vietqr_payment(gateway="cod", method="cod", request_id="")]),
     ],
 )
 async def test_nothing_to_reconcile_skips_the_gateway(
     order_status: str, payments: list
 ) -> None:
-    pb, gateway = order_store(order_status), gateway_reporting("PAID", 50000)
+    pb, gateway = order_store(order_status), gateway_reporting((1, 50000))
     await reconcile(pb, payments, gateway)
-    gateway.get_payment.assert_not_called()
+    gateway.check_order.assert_not_called()
     pb.update_record.assert_not_called()

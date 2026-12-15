@@ -6,44 +6,46 @@ from fastapi import FastAPI
 
 from app.config import (
     EcommerceSettings,
-    PayosSettings,
     Settings,
     VietQrSettings,
     get_settings,
 )
-from app.infrastructure.payos import PayosClient, PayosGatewayError
 from app.infrastructure.pocketbase.client import PocketBaseClient
 from app.infrastructure.rate_limits import get_limiter
+from app.infrastructure.vietqr import VietQrClient, VietQrGatewayError
 from app.interface.dependencies import get_static_pocketbase_client
 from app.interface.exception_handlers import register_exception_handlers
-from app.interface.routes.public_order import get_payos_client, public_order_router
+from app.interface.routes.public_order import get_vietqr_client, public_order_router
 
 SITE_ID = "site_alpha_123"
 
 
-def configured_payos(**overrides: object) -> PayosSettings:
+def configured_vietqr(**overrides: object) -> VietQrSettings:
     values: dict[str, object] = {
         "enabled": True,
-        "client_id": "client-1",
-        "api_key": "api-1",
-        "checksum_key": "test-checksum-key",
-        "return_url": "https://admin.test/ecommerce/checkout/success",
-        "cancel_url": "https://admin.test/ecommerce/checkout/cancel",
+        "username": "api-user",
+        "password": "api-pass",
+        "callback_username": "vietqr-caller",
+        "callback_password": "s3cret-pass",
+        "bank_code": "MB",
+        "bank_account": "0852240768",
+        "account_name": "NEXA SHOP",
     }
     values.update(overrides)
-    return PayosSettings(**values)
+    return VietQrSettings(**values)
 
 
-def payos_mock(**link: object) -> AsyncMock:
-    client = AsyncMock(spec=PayosClient)
-    client.create_payment.return_value = {
-        "checkoutUrl": "https://pay.payos.test/web/link1",
+def vietqr_mock(**qr: object) -> AsyncMock:
+    client = AsyncMock(spec=VietQrClient)
+    client.create_qr.return_value = {
         "qrCode": "00020101021238EMVQR",
-        "bin": "970422",
-        "accountNumber": "113366668888",
-        "accountName": "NEXA SHOP",
-        "paymentLinkId": "link1",
-        **link,
+        "qrLink": "https://pro.vietqr.test/qr-generated?token=abc",
+        "bankCode": "MB",
+        "bankAccount": "0852240768",
+        "userBankName": "NEXA SHOP",
+        "content": "NXCONTENT",
+        "vaAccount": "",
+        **qr,
     }
     return client
 
@@ -70,8 +72,7 @@ def test_ecommerce(**overrides: object) -> EcommerceSettings:
 
 def create_test_app(
     mock_pb: AsyncMock,
-    mock_payos: AsyncMock | None = None,
-    payos: PayosSettings | None = None,
+    mock_vietqr: AsyncMock | None = None,
     vietqr: VietQrSettings | None = None,
     ecommerce: EcommerceSettings | None = None,
 ) -> FastAPI:
@@ -80,11 +81,10 @@ def create_test_app(
     app.include_router(public_order_router)
 
     app.dependency_overrides[get_static_pocketbase_client] = lambda: mock_pb
-    app.dependency_overrides[get_payos_client] = lambda: mock_payos or payos_mock()
+    app.dependency_overrides[get_vietqr_client] = lambda: mock_vietqr or vietqr_mock()
     app.dependency_overrides[get_settings] = lambda: Settings(
         rate_limit_storage_uri="memory://",
-        payos=payos or configured_payos(),
-        vietqr=vietqr or VietQrSettings(),
+        vietqr=vietqr or configured_vietqr(),
         ecommerce=ecommerce or test_ecommerce(),
     )
     get_limiter("memory://").storage.reset()
@@ -212,8 +212,8 @@ def created(mock_pb: AsyncMock, collection: str) -> list[dict]:
 async def test_create_order_vietqr_returns_qr_and_records_order_code(
     mock_pb: AsyncMock,
 ) -> None:
-    payos = payos_mock()
-    app = create_test_app(mock_pb, mock_payos=payos)
+    vietqr = vietqr_mock()
+    app = create_test_app(mock_pb, mock_vietqr=vietqr)
 
     response = await place_order(app, one_item_order("vietqr"))
 
@@ -221,40 +221,47 @@ async def test_create_order_vietqr_returns_qr_and_records_order_code(
     body = response.json()
     assert body["payment_method"] == "vietqr"
     assert body["total"] == 250000
-    assert body["pay_url"] == "https://pay.payos.test/web/link1"
+    assert body["pay_url"] == "https://pro.vietqr.test/qr-generated?token=abc"
     assert body["qr_code"] == "00020101021238EMVQR"
-    assert body["bank_bin"] == "970422"
-    assert body["account_number"] == "113366668888"
+    assert body["bank_code"] == "MB"
+    assert body["account_number"] == "0852240768"
     assert body["account_name"] == "NEXA SHOP"
+    # What VietQR put in the QR, which the bank may have prefixed.
+    assert body["transfer_content"] == "NXCONTENT"
 
-    sent = payos.create_payment.await_args.kwargs
+    sent = vietqr.create_qr.await_args.kwargs
     assert sent["amount"] == 250000
-    # payOS caps transfer content at 9 characters for unlinked bank accounts.
-    assert len(sent["description"]) == 9
-    assert body["transfer_content"] == sent["description"]
-    # JavaScript-safe integer, the largest orderCode payOS accepts.
-    assert 0 < sent["order_code"] <= 2**53 - 1
+    assert sent["bank_account"] == "0852240768"
+    # VietQR.vn caps orderId at 13 characters, no special characters.
+    assert len(sent["order_code"]) == 13 and sent["order_code"].isalnum()
 
     [record] = created(mock_pb, "payments")
-    assert record["gateway"] == "payos"
+    assert record["gateway"] == "vietqr"
     assert record["method"] == "vietqr"
     assert record["status"] == "pending"
     assert record["amount"] == 250000
-    # The webhook finds the payment by this value.
-    assert record["request_id"] == str(sent["order_code"])
+    # The callback finds the payment by this value.
+    assert record["request_id"] == sent["order_code"]
+
+
+@pytest.mark.asyncio
+async def test_virtual_account_is_the_one_shown(mock_pb: AsyncMock) -> None:
+    app = create_test_app(mock_pb, mock_vietqr=vietqr_mock(vaAccount="VQRQ123"))
+    response = await place_order(app, one_item_order("vietqr"))
+    assert response.json()["account_number"] == "VQRQ123"
 
 
 @pytest.mark.asyncio
 async def test_two_vietqr_orders_get_different_order_codes(
     mock_pb: AsyncMock,
 ) -> None:
-    payos = payos_mock()
-    app = create_test_app(mock_pb, mock_payos=payos)
+    vietqr = vietqr_mock()
+    app = create_test_app(mock_pb, mock_vietqr=vietqr)
 
     for _ in range(2):
         await place_order(app, one_item_order("vietqr"))
 
-    codes = [call.kwargs["order_code"] for call in payos.create_payment.await_args_list]
+    codes = [call.kwargs["order_code"] for call in vietqr.create_qr.await_args_list]
     assert codes[0] != codes[1]
 
 
@@ -262,11 +269,12 @@ async def test_two_vietqr_orders_get_different_order_codes(
 async def test_bank_transfer_returns_static_vietqr_when_account_is_configured(
     mock_pb: AsyncMock,
 ) -> None:
+    # A receiving account is enough; no VietQR.vn API credentials are needed.
     app = create_test_app(
         mock_pb,
         vietqr=VietQrSettings(
-            bank_bin="970436",
-            account_number="0011002233",
+            bank_code="970436",
+            bank_account="0011002233",
             account_name="NEXA SHOP",
         ),
     )
@@ -282,42 +290,6 @@ async def test_bank_transfer_returns_static_vietqr_when_account_is_configured(
     assert url.params["addInfo"] == body["transfer_content"]
     assert url.params["accountName"] == "NEXA SHOP"
     assert body["account_number"] == "0011002233"
-
-
-@pytest.mark.asyncio
-async def test_create_order_bank_transfer_success(mock_pb: AsyncMock) -> None:
-    app = create_test_app(mock_pb)
-    payload = {
-        "customer_name": "Le Van C",
-        "customer_phone": "0912345678",
-        "payment_method": "bank",
-        "items": [
-            {
-                "property_id": "prop_item_3",
-                "quantity": 3,
-                "unit_price": 100000,
-            }
-        ],
-    }
-
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        response = await client.post(f"/public/sites/{SITE_ID}/orders", json=payload)
-
-    assert response.status_code == 201
-    data = response.json()
-    assert data["payment_method"] == "bank"
-    assert data["total"] == 300000
-    assert data["pay_url"] is None
-
-    payment_calls = [
-        call
-        for call in mock_pb.create_record.call_args_list
-        if call.args[0] == "payments"
-    ]
-    assert len(payment_calls) == 1
-    assert payment_calls[0].args[1]["method"] == "bank"
 
 
 @pytest.mark.asyncio
@@ -519,16 +491,16 @@ async def test_rejection_on_negative_unit_price(mock_pb: AsyncMock) -> None:
 @pytest.mark.parametrize(
     "failure",
     [
-        {"side_effect": PayosGatewayError("payOS timeout")},
-        {"return_value": {"checkoutUrl": "https://pay.payos.test/web/x"}},
+        {"side_effect": VietQrGatewayError("VietQR timeout")},
+        {"return_value": {"qrLink": "https://pro.vietqr.test/x"}},
     ],
 )
 async def test_vietqr_failure_returns_502_and_cancels_order(
     mock_pb: AsyncMock, failure: dict
 ) -> None:
-    payos = payos_mock()
-    payos.create_payment.configure_mock(**failure)
-    app = create_test_app(mock_pb, mock_payos=payos)
+    vietqr = vietqr_mock()
+    vietqr.create_qr.configure_mock(**failure)
+    app = create_test_app(mock_pb, mock_vietqr=vietqr)
 
     response = await place_order(app, one_item_order("vietqr"))
 
@@ -543,22 +515,32 @@ async def test_vietqr_failure_returns_502_and_cancels_order(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "missing", ["enabled", "client_id", "api_key", "checksum_key", "return_url"]
+    "missing",
+    [
+        "enabled",
+        "username",
+        "password",
+        "callback_username",
+        "callback_password",
+        "bank_code",
+        "bank_account",
+        "account_name",
+    ],
 )
 async def test_vietqr_incomplete_config_returns_503_before_creating_order(
     mock_pb: AsyncMock, missing: str
 ) -> None:
-    payos = payos_mock()
+    vietqr = vietqr_mock()
     empty = False if missing == "enabled" else ""
     app = create_test_app(
-        mock_pb, mock_payos=payos, payos=configured_payos(**{missing: empty})
+        mock_pb, mock_vietqr=vietqr, vietqr=configured_vietqr(**{missing: empty})
     )
 
     response = await place_order(app, one_item_order("vietqr"))
 
     assert response.status_code == 503
     assert response.json()["detail"] == "VietQR payments are not available"
-    payos.create_payment.assert_not_awaited()
+    vietqr.create_qr.assert_not_awaited()
     mock_pb.create_record.assert_not_awaited()
 
 

@@ -16,10 +16,11 @@ from app.application.services.order_policy import (
     serialize_order,
     validate_transition,
 )
+from app.config import get_settings
 from app.infrastructure.logging import get_logger
-from app.infrastructure.payos import PayosClient, PayosGatewayError
 from app.infrastructure.pocketbase.client import PocketBaseClient
 from app.infrastructure.pocketbase.filters import sanitize_filter_value
+from app.infrastructure.vietqr import VietQrClient, VietQrGatewayError
 
 
 def filter_value(value: str) -> str:
@@ -621,15 +622,15 @@ class TransactionalService:
         return payment
 
     @serialize_order
-    async def reconcile_payos_payment(
+    async def reconcile_vietqr_payment(
         self,
         pb: PocketBaseClient,
         token: str,
         order_id: str,
         user_id: str | None = None,
-        payos_client: PayosClient | None = None,
+        vietqr_client: VietQrClient | None = None,
     ) -> dict[str, Any]:
-        """Ask payOS about a pending payment whose webhook may not have arrived."""
+        """Ask VietQR.vn about a pending payment whose callback may not have arrived."""
         order = await pb.find_one_by_filter(
             "orders", f'order_id={filter_value(order_id)} && deleted_at=""', token=token
         )
@@ -641,25 +642,31 @@ class TransactionalService:
             (
                 p
                 for p in payments
-                if p.get("gateway") == "payos" and p.get("status") == "pending"
+                if p.get("gateway") == "vietqr" and p.get("status") == "pending"
             ),
             None,
         )
         if not payment or not payment.get("request_id"):
             return await self.get_order(pb, token, order_id)
 
-        client = payos_client or PayosClient()
+        client = vietqr_client or VietQrClient()
         try:
-            link = await client.get_payment(int(payment["request_id"]))
-        except PayosGatewayError as exc:
+            found = await client.check_order(
+                payment["request_id"], get_settings().vietqr.bank_account
+            )
+        except VietQrGatewayError as exc:
             logger.warning(
-                "payOS status query failed during reconciliation",
+                "VietQR status query failed during reconciliation",
                 extra={"order_id": order_id, "error": str(exc)},
             )
             return await self.get_order(pb, token, order_id)
 
-        status = link.get("status")
-        if status == "PAID" and link.get("amountPaid", 0) >= payment["amount"]:
+        # VietQR status: 0 waiting, 1 paid, 2 expired.
+        paid = any(
+            row.get("status") == 1 and row.get("amount", 0) >= payment["amount"]
+            for row in found
+        )
+        if paid:
             await pb.update_record(
                 "payments",
                 payment["id"],
@@ -674,7 +681,7 @@ class TransactionalService:
                 token=token,
                 user_id=user_id,
             )
-        elif status in {"CANCELLED", "EXPIRED", "FAILED"}:
+        elif found and all(row.get("status") == 2 for row in found):
             await pb.update_record(
                 "payments",
                 payment["id"],

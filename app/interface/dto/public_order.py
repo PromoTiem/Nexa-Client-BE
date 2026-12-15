@@ -64,7 +64,7 @@ class PublicOrderResponse(BaseModel):
     qr_code_url: str | None = Field(
         default=None, description="Ready-made QR image for manual bank transfer"
     )
-    bank_bin: str | None = None
+    bank_code: str | None = None
     account_number: str | None = None
     account_name: str | None = None
     transfer_content: str | None = None
