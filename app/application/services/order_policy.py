@@ -24,9 +24,9 @@ def public_order_status(
 ) -> str:
     """What a shopper polling for payment sees: paid, pending, failed or cancelled.
 
-    A cancelled order is final. Paid follows the MoMo IPN handler's own rule:
-    the order is paid, or its latest payment completed (the IPN writes the
-    payment before the order). A declined IPN fails the payment but leaves the
+    A cancelled order is final. Paid follows the payOS webhook's own rule:
+    the order is paid, or its latest payment completed (the webhook writes the
+    payment before the order). A failed webhook fails the payment but leaves the
     order pending, so a failed latest payment reads "failed" and the storefront
     can stop polling.
     """

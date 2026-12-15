@@ -55,19 +55,27 @@ class AnalyticsSettings(BaseSettings):
     daily_aggregation_hour: int = 2  # UTC hour to run daily aggregation (0-23)
 
 
-class MomoSettings(BaseSettings):
+class PayosSettings(BaseSettings):
     model_config = SettingsConfigDict(extra="ignore")
 
     enabled: bool = False
-    partner_code: str = ""
-    access_key: str = ""
-    secret_key: str = ""
-    public_key: str = ""
-    endpoint: str = "https://test-payment.momo.vn/v2/gateway/api/create"
-    query_endpoint: str = "https://test-payment.momo.vn/v2/gateway/api/query"
-    ipn_url: str = ""
-    redirect_url: str = ""
+    client_id: str = ""
+    api_key: str = ""
+    checksum_key: str = ""
+    endpoint: str = "https://api-merchant.payos.vn"
+    return_url: str = ""
+    cancel_url: str = ""
     order_expire_minutes: int = 15
+
+
+class VietQrSettings(BaseSettings):
+    """Receiving account for the static QR shown on manual bank transfers."""
+
+    model_config = SettingsConfigDict(extra="ignore")
+
+    bank_bin: str = ""
+    account_number: str = ""
+    account_name: str = ""
 
 
 DEMO_ECOMMERCE_PRICES: dict[str, int] = {
@@ -148,8 +156,9 @@ class Settings(BaseSettings):
     # Analytics
     analytics: AnalyticsSettings = AnalyticsSettings()
 
-    # MoMo Payment Gateway
-    momo: MomoSettings = MomoSettings()
+    # VietQR: payOS for confirmed payments, a static account for manual transfer
+    payos: PayosSettings = PayosSettings()
+    vietqr: VietQrSettings = VietQrSettings()
 
     # Public ecommerce checkout pricing
     ecommerce: EcommerceSettings = EcommerceSettings()

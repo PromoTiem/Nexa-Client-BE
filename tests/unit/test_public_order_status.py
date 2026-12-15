@@ -1,4 +1,4 @@
-"""GET /public/sites/{site_id}/orders/{order_id}: the storefront's MoMo poll.
+"""GET /public/sites/{site_id}/orders/{order_id}: the storefront's payment poll.
 
 The storefront polls every 3 s and reads ``status``: "paid"/"completed" ends in
 success, "cancelled"/"failed" stops polling. The body must never carry PII.
@@ -11,22 +11,16 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from app.config import EcommerceSettings, MomoSettings, Settings, get_settings
-from app.infrastructure.momo.client import MomoGatewayClient
-from app.infrastructure.momo.dto import MomoCreatePaymentResponse
+from app.config import EcommerceSettings, PayosSettings, Settings, get_settings
+from app.infrastructure.payos import PayosClient, sign_data
 from app.infrastructure.rate_limits import get_limiter
 from app.interface.dependencies import get_static_pocketbase_client
 from app.interface.exception_handlers import register_exception_handlers
-from app.interface.routes.public_order import get_momo_client, public_order_router
-from app.interface.routes.webhooks_momo import momo_webhook_router
+from app.interface.routes.public_order import get_payos_client, public_order_router
+from app.interface.routes.webhooks_payos import payos_webhook_router
 from tests.fake_pocketbase import FakePocketBase
-from tests.unit.test_momo_webhook import (
-    SAMPLE_ACCESS_KEY,
-    SAMPLE_PARTNER_CODE,
-    SAMPLE_SECRET_KEY,
-    make_signed_ipn_payload,
-)
 
+CHECKSUM_KEY = "test-checksum-key"
 SITE_ID = "site_alpha_123"
 OTHER_SITE = "site_beta_456"
 PII = ("Nguyen Van A", "0901234567", "guest@example.com", "123 Le Loi")
@@ -45,7 +39,7 @@ def order(order_id: str, status: str, *, site_id: str = SITE_ID, **extra: Any):
         "total": 720_000,
         "currency": "VND",
         "notes": "ring the bell",
-        "metadata": {"shipping_address": PII[3], "payment_method": "momo"},
+        "metadata": {"shipping_address": PII[3], "payment_method": "vietqr"},
         "deleted_at": "",
         "created_at": "2026-11-16T01:00:00Z",
         **extra,
@@ -57,31 +51,31 @@ def payment(order_id: str, status: str, created_at: str) -> dict[str, Any]:
         "id": f"rec_pay_{order_id}_{created_at[-3:]}",
         "payment_id": f"pay_{order_id}_{created_at[-3:]}",
         "order_id": order_id,
-        "gateway": "momo",
-        "method": "momo",
+        "gateway": "payos",
+        "method": "vietqr",
         "status": status,
         "amount": 720_000,
         "created_at": created_at,
     }
 
 
-def build_app(pb: FakePocketBase, momo_client: Any = None) -> FastAPI:
+def build_app(pb: FakePocketBase, payos_client: Any = None) -> FastAPI:
     app = FastAPI()
     register_exception_handlers(app)
     app.include_router(public_order_router)
-    app.include_router(momo_webhook_router)
+    app.include_router(payos_webhook_router)
     app.dependency_overrides[get_static_pocketbase_client] = lambda: pb
-    if momo_client is not None:
-        app.dependency_overrides[get_momo_client] = lambda: momo_client
+    if payos_client is not None:
+        app.dependency_overrides[get_payos_client] = lambda: payos_client
     settings = Settings(
         rate_limit_storage_uri="memory://",
-        momo=MomoSettings(
+        payos=PayosSettings(
             enabled=True,
-            partner_code=SAMPLE_PARTNER_CODE,
-            access_key=SAMPLE_ACCESS_KEY,
-            secret_key=SAMPLE_SECRET_KEY,
-            ipn_url="https://client-be.test/public/webhooks/momo/ipn",
-            redirect_url="https://shop.test/checkout/success",
+            client_id="client-1",
+            api_key="api-1",
+            checksum_key=CHECKSUM_KEY,
+            return_url="https://shop.test/checkout/success",
+            cancel_url="https://shop.test/checkout/cancel",
         ),
         ecommerce=EcommerceSettings(
             prices={"p-ly-gom": 720_000}, free_shipping_threshold=0, shipping_fee=0
@@ -115,10 +109,10 @@ def assert_no_pii(response: httpx.Response) -> None:
         ("pending", [("pending", "001")], "pending", "pending"),
         ("pending", [], "pending", None),
         ("cancelled", [("failed", "001")], "cancelled", "failed"),
-        # A declined MoMo IPN fails the payment but leaves the order pending.
+        # A failed payOS webhook fails the payment but leaves the order pending.
         ("pending", [("pending", "001"), ("failed", "002")], "failed", "failed"),
-        # IPN marks the payment completed before the order; both count as paid,
-        # the same rule the IPN handler uses for idempotency.
+        # The webhook marks the payment completed before the order; both count as paid,
+        # the same rule the webhook handler uses for idempotency.
         ("pending", [("completed", "002"), ("pending", "001")], "paid", "completed"),
     ],
 )
@@ -203,7 +197,7 @@ async def test_polling_every_three_seconds_for_a_minute_is_not_rate_limited() ->
     assert codes == [200] * 20
 
 
-async def _momo_checkout(pb: FakePocketBase, app: FastAPI) -> str:
+async def _vietqr_checkout(pb: FakePocketBase, app: FastAPI) -> str:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -214,7 +208,7 @@ async def _momo_checkout(pb: FakePocketBase, app: FastAPI) -> str:
                 "customer_phone": PII[1],
                 "customer_email": PII[2],
                 "shipping_address": PII[3],
-                "payment_method": "momo",
+                "payment_method": "vietqr",
                 "total": 720_000,
                 "items": [{"property_id": "p-ly-gom", "quantity": 1, "unit_price": 1}],
             },
@@ -223,46 +217,44 @@ async def _momo_checkout(pb: FakePocketBase, app: FastAPI) -> str:
     return response.json()["order_id"]
 
 
-def momo_client() -> AsyncMock:
-    client = AsyncMock(spec=MomoGatewayClient)
-    client.partner_code = SAMPLE_PARTNER_CODE
-    client.create_payment.return_value = MomoCreatePaymentResponse(
-        partnerCode=SAMPLE_PARTNER_CODE,
-        requestId="req_1",
-        orderId="ignored",
-        amount=720_000,
-        responseTime=1700000000000,
-        message="Successful.",
-        resultCode=0,
-        payUrl="https://test-payment.momo.vn/pay",
-    )
+def payos_client() -> AsyncMock:
+    client = AsyncMock(spec=PayosClient)
+    client.create_payment.return_value = {
+        "checkoutUrl": "https://pay.payos.test/web/link1",
+        "qrCode": "00020101021238EMVQR",
+    }
     return client
 
 
 @pytest.mark.parametrize(
-    "result_code,expected_status,expected_payment",
-    [(0, "paid", "completed"), (1006, "failed", "failed")],
+    "code,expected_status,expected_payment",
+    [("00", "paid", "completed"), ("01", "failed", "failed")],
 )
-async def test_ipn_outcome_is_what_the_poll_reads(
-    result_code: int, expected_status: str, expected_payment: str
+async def test_webhook_outcome_is_what_the_poll_reads(
+    code: str, expected_status: str, expected_payment: str
 ) -> None:
     pb = FakePocketBase(orders=[], order_items=[], payments=[], properties=[])
-    app = build_app(pb, momo_client())
-    order_id = await _momo_checkout(pb, app)
+    gateway = payos_client()
+    app = build_app(pb, gateway)
+    order_id = await _vietqr_checkout(pb, app)
 
     before = await get_status(app, order_id)
     assert before.json()["status"] == "pending"
 
+    data = {
+        "orderCode": gateway.create_payment.await_args.kwargs["order_code"],
+        "amount": 720_000,
+        "code": code,
+        "reference": "FT123",
+    }
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        ipn = await client.post(
-            "/public/webhooks/momo/ipn",
-            json=make_signed_ipn_payload(
-                order_id=order_id, amount=720_000, result_code=result_code
-            ),
+        webhook = await client.post(
+            "/public/webhooks/payos",
+            json={"data": data, "signature": sign_data(data, CHECKSUM_KEY)},
         )
-    assert ipn.status_code == 200, ipn.text
+    assert webhook.status_code == 200, webhook.text
 
     after = await get_status(app, order_id)
     assert after.status_code == 200

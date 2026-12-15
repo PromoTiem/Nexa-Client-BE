@@ -14,7 +14,7 @@ from app.interface.middlewares.dynamic_cors import DynamicCORSMiddleware
 from app.interface.middlewares.public_body_limit import PublicBodyLimitMiddleware
 from app.interface.routes import router
 from app.interface.routes.public_order import public_order_router
-from app.interface.routes.webhooks_momo import momo_webhook_router
+from app.interface.routes.webhooks_payos import payos_webhook_router
 
 logger = get_logger("main")
 
@@ -154,4 +154,4 @@ app.add_middleware(
 
 app.include_router(router)
 app.include_router(public_order_router)
-app.include_router(momo_webhook_router)
+app.include_router(payos_webhook_router)

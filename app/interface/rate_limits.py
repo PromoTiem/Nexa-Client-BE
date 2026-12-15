@@ -42,7 +42,7 @@ async def public_submission_limit(
 async def public_order_status_limit(
     request: Request, settings: Settings = Depends(get_settings)
 ) -> None:
-    # The storefront polls every 3 s while MoMo confirms; reuse the per-IP
+    # The storefront polls every 3 s while payOS confirms; reuse the per-IP
     # public analytics quota rather than the 5/minute submission quota.
     address = request.client.host if request.client else "unknown"
     await _check(settings, "100/minute", "public-order-status-ip", address)

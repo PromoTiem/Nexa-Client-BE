@@ -117,7 +117,7 @@ async def reconcile_order(
     current = await service.get_order(pb, ctx.token, order_id)
     await ctx.enforce_site(pb, current["site_id"])
     return OrderDetail(
-        **await service.reconcile_momo_payment(pb, ctx.token, order_id, _user_id(ctx))
+        **await service.reconcile_payos_payment(pb, ctx.token, order_id, _user_id(ctx))
     )
 
 

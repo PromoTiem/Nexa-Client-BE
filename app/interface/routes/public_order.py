@@ -1,3 +1,6 @@
+import secrets
+import time
+from urllib.parse import urlencode
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -14,7 +17,7 @@ from app.application.services.public_submission_service import (
 )
 from app.config import Settings, get_settings
 from app.infrastructure.logging import get_logger
-from app.infrastructure.momo.client import MomoGatewayClient, MomoGatewayError
+from app.infrastructure.payos import PayosClient, PayosGatewayError
 from app.infrastructure.pocketbase.client import PocketBaseClient
 from app.infrastructure.pocketbase.filters import sanitize_filter_value
 from app.interface.dependencies import get_static_pocketbase_client
@@ -34,38 +37,53 @@ logger = get_logger("public_orders")
 public_order_router = APIRouter(prefix="/public", tags=["Public Orders"])
 
 
-def get_momo_client() -> MomoGatewayClient:
-    return MomoGatewayClient()
+def get_payos_client() -> PayosClient:
+    return PayosClient()
 
 
-def momo_checkout_configured(settings: Settings) -> bool:
-    """A usable MoMo checkout needs the full round trip, not just a partner code.
-
-    Without the IPN URL MoMo cannot confirm the payment, and without the
-    redirect URL the shopper never returns to the storefront.
-    """
-    momo = settings.momo
+def payos_checkout_configured(settings: Settings) -> bool:
+    """payOS needs credentials and both pages it can send the shopper back to."""
+    payos = settings.payos
     return bool(
-        momo.enabled
-        and momo.partner_code
-        and momo.access_key
-        and momo.secret_key
-        and momo.ipn_url
-        and momo.redirect_url
+        payos.enabled
+        and payos.client_id
+        and payos.api_key
+        and payos.checksum_key
+        and payos.return_url
+        and payos.cancel_url
     )
 
 
-async def record_failed_momo_attempt(
+def new_order_code() -> int:
+    """Unique payOS ``orderCode``; stays within JavaScript's safe integer range."""
+    return int(time.time() * 1000) * 1000 + secrets.randbelow(1000)
+
+
+def transfer_content(order_code: int) -> str:
+    """Nine characters, the payOS limit for accounts not linked through it."""
+    return f"NX{order_code % 10**7:07d}"
+
+
+def static_qr_url(settings: Settings, amount: int, content: str) -> str | None:
+    """VietQR image for a fixed account; nothing confirms this transfer."""
+    account = settings.vietqr
+    if not (account.bank_bin and account.account_number):
+        return None
+    query = urlencode(
+        {"amount": amount, "addInfo": content, "accountName": account.account_name}
+    )
+    return (
+        "https://img.vietqr.io/image/"
+        f"{account.bank_bin}-{account.account_number}-compact2.png?{query}"
+    )
+
+
+async def record_failed_vietqr_attempt(
     pb: PocketBaseClient,
     *,
     order_record_id: str | None,
     order_id: str,
-    payment_id: str,
-    request_id: str,
-    amount: int,
-    partner_code: str,
-    raw_payload: dict[str, object],
-    note: str,
+    payment_record: dict[str, object],
 ) -> None:
     """Persist a rejected attempt and cancel the order that can no longer be paid.
 
@@ -73,25 +91,10 @@ async def record_failed_momo_attempt(
     here are logged and swallowed.
     """
     try:
-        await pb.create_record(
-            "payments",
-            {
-                "payment_id": payment_id,
-                "order_id": order_id,
-                "gateway": "momo",
-                "method": "momo",
-                "status": "failed",
-                "request_id": request_id,
-                "amount": amount,
-                "currency": "VND",
-                "partner_code": partner_code,
-                "raw_payload": raw_payload,
-                "notes": note,
-            },
-        )
+        await pb.create_record("payments", {**payment_record, "status": "failed"})
     except Exception as exc:
         logger.error(
-            "Failed to record rejected MoMo payment",
+            "Failed to record rejected VietQR payment",
             extra={"order_id": order_id, "error": str(exc)},
         )
 
@@ -101,7 +104,7 @@ async def record_failed_momo_attempt(
         await pb.update_record("orders", order_record_id, {"status": "cancelled"})
     except Exception as exc:
         logger.error(
-            "Failed to cancel rejected MoMo order",
+            "Failed to cancel rejected VietQR order",
             extra={"order_id": order_id, "error": str(exc)},
         )
 
@@ -116,7 +119,7 @@ async def create_public_order(
     site_id: str,
     body: PublicOrderCreateRequest,
     pb: PocketBaseClient = Depends(get_static_pocketbase_client),
-    momo_client: MomoGatewayClient = Depends(get_momo_client),
+    payos_client: PayosClient = Depends(get_payos_client),
     settings: Settings = Depends(get_settings),
 ) -> PublicOrderResponse:
     validate_id(site_id, "site_id")
@@ -191,19 +194,19 @@ async def create_public_order(
         )
 
     payment_method = (body.payment_method or "cod").strip().lower()
-    if payment_method not in {"momo", "cod", "bank"}:
+    if payment_method not in {"vietqr", "cod", "bank"}:
         raise HTTPException(
             status_code=422,
             detail=f"Unsupported payment method: {payment_method}",
         )
-    if payment_method == "momo" and not momo_checkout_configured(settings):
+    if payment_method == "vietqr" and not payos_checkout_configured(settings):
         logger.warning(
-            "MoMo checkout is disabled or incomplete",
+            "VietQR checkout is disabled or incomplete",
             extra={"site_id": site_id},
         )
         raise HTTPException(
             status_code=503,
-            detail="MoMo payments are not available",
+            detail="VietQR payments are not available",
         )
 
     order_id = f"order_{uuid4().hex}"
@@ -244,138 +247,82 @@ async def create_public_order(
         }
         await pb.create_record("order_items", item_record)
 
-    if payment_method == "momo":
-        request_id = f"req_{uuid4().hex}"
-        payment_id = f"pay_{uuid4().hex}"
-        partner_code = getattr(momo_client, "partner_code", "") or ""
-        momo_req = {
-            "requestId": request_id,
-            "orderId": order_id,
-            "amount": order_total,
-            "orderInfo": f"Order {order_id}",
-            "extraData": "",
-        }
-        try:
-            momo_res = await momo_client.create_payment(momo_req)
-        except MomoGatewayError as exc:
-            logger.error(
-                "MoMo payment initiation failed",
-                extra={"error": str(exc), "order_id": order_id},
-            )
-            await record_failed_momo_attempt(
-                pb,
-                order_record_id=order_record_id,
-                order_id=order_id,
-                payment_id=payment_id,
-                request_id=request_id,
-                amount=order_total,
-                partner_code=partner_code,
-                raw_payload={},
-                note="MoMo gateway error",
-            )
-            raise HTTPException(
-                status_code=502,
-                detail="MoMo payment could not be initiated",
-            ) from exc
-        except Exception as exc:
-            logger.exception(
-                "Unexpected MoMo payment initiation failure",
-                extra={"error": str(exc), "order_id": order_id},
-            )
-            await record_failed_momo_attempt(
-                pb,
-                order_record_id=order_record_id,
-                order_id=order_id,
-                payment_id=payment_id,
-                request_id=request_id,
-                amount=order_total,
-                partner_code=partner_code,
-                raw_payload={},
-                note="Unexpected MoMo gateway error",
-            )
-            raise
-
-        raw_payload = momo_res.model_dump() if hasattr(momo_res, "model_dump") else {}
-        if momo_res.resultCode != 0 or not momo_res.payUrl:
-            logger.warning(
-                "MoMo rejected payment initiation",
-                extra={
-                    "order_id": order_id,
-                    "result_code": momo_res.resultCode,
-                },
-            )
-            await record_failed_momo_attempt(
-                pb,
-                order_record_id=order_record_id,
-                order_id=order_id,
-                payment_id=payment_id,
-                request_id=request_id,
-                amount=order_total,
-                partner_code=partner_code,
-                raw_payload=raw_payload,
-                note=f"MoMo resultCode {momo_res.resultCode}",
-            )
-            raise HTTPException(
-                status_code=502,
-                detail="MoMo payment could not be initiated",
-            )
-
-        payment_record = {
-            "payment_id": payment_id,
-            "order_id": order_id,
-            "gateway": "momo",
-            "method": "momo",
-            "status": "pending",
-            "request_id": request_id,
-            "amount": order_total,
-            "currency": "VND",
-            "partner_code": momo_res.partnerCode or partner_code,
-            "raw_payload": raw_payload,
-        }
-        await pb.create_record("payments", payment_record)
-
-        return PublicOrderResponse(
-            order_id=order_id,
-            status="pending",
-            total=order_total,
-            currency="VND",
-            payment_method="momo",
-            payment_id=payment_id,
-            pay_url=momo_res.payUrl,
-            deeplink=momo_res.deeplink,
-            qr_code_url=momo_res.qrCodeUrl,
-            customer_name=body.customer_name,
-            customer_phone=body.customer_phone,
-            customer_email=str(body.customer_email) if body.customer_email else None,
-        )
-
     payment_id = f"pay_{uuid4().hex}"
-    payment_record = {
-        "payment_id": payment_id,
-        "order_id": order_id,
-        "gateway": payment_method,
-        "method": payment_method,
-        "status": "pending",
-        "amount": order_total,
-        "currency": "VND",
-        "notes": f"Payment method: {payment_method.upper()}",
-    }
-    await pb.create_record("payments", payment_record)
-
-    return PublicOrderResponse(
+    order_code = new_order_code()
+    content = transfer_content(order_code)
+    response = PublicOrderResponse(
         order_id=order_id,
         status="pending",
         total=order_total,
         currency="VND",
         payment_method=payment_method,
         payment_id=payment_id,
-        pay_url=None,
-        deeplink=None,
-        qr_code_url=None,
         customer_name=body.customer_name,
         customer_phone=body.customer_phone,
         customer_email=str(body.customer_email) if body.customer_email else None,
     )
+    payment_record = {
+        "payment_id": payment_id,
+        "order_id": order_id,
+        "gateway": "payos" if payment_method == "vietqr" else payment_method,
+        "method": payment_method,
+        "status": "pending",
+        "amount": order_total,
+        "currency": "VND",
+    }
+
+    if payment_method == "vietqr":
+        payment_record["request_id"] = str(order_code)
+        try:
+            link = await payos_client.create_payment(
+                order_code=order_code,
+                amount=order_total,
+                description=content,
+                return_url=settings.payos.return_url,
+                cancel_url=settings.payos.cancel_url,
+                expired_at=int(time.time()) + settings.payos.order_expire_minutes * 60,
+            )
+            if not link.get("checkoutUrl") or not link.get("qrCode"):
+                raise PayosGatewayError("payOS response has no checkout URL or QR")
+        except Exception as exc:
+            logger.error(
+                "VietQR payment initiation failed",
+                extra={"error": str(exc), "order_id": order_id},
+            )
+            await record_failed_vietqr_attempt(
+                pb,
+                order_record_id=order_record_id,
+                order_id=order_id,
+                payment_record=payment_record,
+            )
+            if not isinstance(exc, PayosGatewayError):
+                raise
+            raise HTTPException(
+                status_code=502,
+                detail="VietQR payment could not be initiated",
+            ) from exc
+
+        payment_record["raw_payload"] = link
+        response.pay_url = link["checkoutUrl"]
+        response.qr_code = link["qrCode"]
+        response.bank_bin = link.get("bin")
+        response.account_number = link.get("accountNumber")
+        response.account_name = link.get("accountName")
+        response.transfer_content = content
+    else:
+        payment_record["notes"] = f"Payment method: {payment_method.upper()}"
+        if payment_method == "bank":
+            qr_url = static_qr_url(settings, order_total, content)
+            if qr_url:
+                response.qr_code_url = qr_url
+                response.bank_bin = settings.vietqr.bank_bin
+                response.account_number = settings.vietqr.account_number
+                response.account_name = settings.vietqr.account_name
+                response.transfer_content = content
+                payment_record["notes"] += f", content {content}"
+
+    await pb.create_record("payments", payment_record)
+    return response
 
 
 @public_order_router.get(
@@ -401,7 +348,7 @@ async def get_public_order_status(
         if exc.status_code == 404:
             raise HTTPException(status_code=404, detail="Order not found") from exc
         raise
-    # Same read as the MoMo IPN handler: the newest payment for the order.
+    # Same read as the payOS webhook handler: the newest payment for the order.
     payments = await pb.list_records(
         "payments", filter=order_filter, sort="-created_at", page=1, per_page=1
     )

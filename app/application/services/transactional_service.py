@@ -17,7 +17,7 @@ from app.application.services.order_policy import (
     validate_transition,
 )
 from app.infrastructure.logging import get_logger
-from app.infrastructure.momo.client import MomoGatewayClient, MomoGatewayError
+from app.infrastructure.payos import PayosClient, PayosGatewayError
 from app.infrastructure.pocketbase.client import PocketBaseClient
 from app.infrastructure.pocketbase.filters import sanitize_filter_value
 
@@ -621,15 +621,15 @@ class TransactionalService:
         return payment
 
     @serialize_order
-    async def reconcile_momo_payment(
+    async def reconcile_payos_payment(
         self,
         pb: PocketBaseClient,
         token: str,
         order_id: str,
         user_id: str | None = None,
-        momo_client: MomoGatewayClient | None = None,
+        payos_client: PayosClient | None = None,
     ) -> dict[str, Any]:
-        """Query MoMo payment gateway status and reconcile pending order/payment state."""
+        """Ask payOS about a pending payment whose webhook may not have arrived."""
         order = await pb.find_one_by_filter(
             "orders", f'order_id={filter_value(order_id)} && deleted_at=""', token=token
         )
@@ -637,40 +637,33 @@ class TransactionalService:
             return await self.get_order(pb, token, order_id)
 
         payments = await self._order_children(pb, token, "payments", order_id)
-        momo_payment = next(
+        payment = next(
             (
                 p
                 for p in payments
-                if (p.get("gateway") == "momo" or p.get("method") == "momo")
-                and p.get("status") == "pending"
+                if p.get("gateway") == "payos" and p.get("status") == "pending"
             ),
             None,
         )
-
-        if not momo_payment or not momo_payment.get("request_id"):
+        if not payment or not payment.get("request_id"):
             return await self.get_order(pb, token, order_id)
 
-        client = momo_client or MomoGatewayClient()
+        client = payos_client or PayosClient()
         try:
-            query_res = await client.query_payment(
-                order_id=order_id,
-                request_id=momo_payment["request_id"],
-            )
-        except MomoGatewayError as exc:
+            link = await client.get_payment(int(payment["request_id"]))
+        except PayosGatewayError as exc:
             logger.warning(
-                "MoMo status query failed during reconciliation",
+                "payOS status query failed during reconciliation",
                 extra={"order_id": order_id, "error": str(exc)},
             )
             return await self.get_order(pb, token, order_id)
 
-        if query_res.resultCode == 0:
-            payment_update: dict[str, Any] = {"status": "completed"}
-            if query_res.transId is not None:
-                payment_update["trans_id"] = str(query_res.transId)
+        status = link.get("status")
+        if status == "PAID" and link.get("amountPaid", 0) >= payment["amount"]:
             await pb.update_record(
                 "payments",
-                momo_payment["id"],
-                payment_update,
+                payment["id"],
+                {"status": "completed"},
                 token=token,
                 user_id=user_id,
             )
@@ -681,10 +674,10 @@ class TransactionalService:
                 token=token,
                 user_id=user_id,
             )
-        elif query_res.resultCode in {1001, 1002, 1006}:
+        elif status in {"CANCELLED", "EXPIRED", "FAILED"}:
             await pb.update_record(
                 "payments",
-                momo_payment["id"],
+                payment["id"],
                 {"status": "failed"},
                 token=token,
                 user_id=user_id,

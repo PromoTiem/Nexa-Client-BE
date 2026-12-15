@@ -1,4 +1,4 @@
-"""PocketBase schema migration script for MoMo and external payment gateway tracking.
+"""PocketBase schema migration script for external payment gateway tracking.
 
 Adds external payment gateway tracking fields to the `payments` collection:
 - gateway (text, required=False)
@@ -90,7 +90,7 @@ async def run_migration(
     email = admin_email or settings.pocketbase_admin_email
     password = admin_password or settings.pocketbase_admin_password
 
-    print("--- MoMo / Payment Gateway Migration ---")
+    print("--- Payment Gateway Migration ---")
     print(f"Target URL: {base_url}")
     print(f"Target Collection: {COLLECTION_NAME}")
     print(f"Dry Run Mode: {dry_run}")
@@ -191,7 +191,7 @@ async def run_migration(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Migrate PocketBase payments collection to include MoMo / external gateway fields."
+        description="Migrate PocketBase payments collection to include external gateway fields."
     )
     parser.add_argument(
         "--dry-run",

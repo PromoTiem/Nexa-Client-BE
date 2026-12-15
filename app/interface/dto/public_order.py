@@ -2,7 +2,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-PublicPaymentMethod = Literal["momo", "cod", "bank"]
+PublicPaymentMethod = Literal["vietqr", "cod", "bank"]
 
 
 class PublicOrderItemCreate(BaseModel):
@@ -32,7 +32,7 @@ class PublicOrderCreateRequest(BaseModel):
         default=None, description="Shipping destination address"
     )
     payment_method: str = Field(
-        default="cod", description="Payment method: momo, cod, bank"
+        default="cod", description="Payment method: vietqr, cod, bank"
     )
     items: list[PublicOrderItemCreate] = Field(
         min_length=1, description="List of order items, non-empty"
@@ -58,8 +58,16 @@ class PublicOrderResponse(BaseModel):
     payment_method: str
     payment_id: str | None = None
     pay_url: str | None = None
-    deeplink: str | None = None
-    qr_code_url: str | None = None
+    qr_code: str | None = Field(
+        default=None, description="VietQR payload to render as a QR image"
+    )
+    qr_code_url: str | None = Field(
+        default=None, description="Ready-made QR image for manual bank transfer"
+    )
+    bank_bin: str | None = None
+    account_number: str | None = None
+    account_name: str | None = None
+    transfer_content: str | None = None
     customer_name: str | None = None
     customer_phone: str | None = None
     customer_email: str | None = None
