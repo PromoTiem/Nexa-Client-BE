@@ -1,7 +1,8 @@
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlparse
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -10,9 +11,20 @@ from pydantic_settings import (
 )
 
 _CONFIG_FILE = Path(__file__).resolve().parent.parent / "config.yaml"
+_PLACEHOLDER_MARKERS = ("placeholder", "changeme", "example")
+_VIETQR_REQUIRED_FIELDS = (
+    "username",
+    "password",
+    "bank_code",
+    "bank_account",
+    "callback_username",
+    "callback_password",
+)
 
 
 class LoggingSettings(BaseSettings):
+    model_config = SettingsConfigDict(extra="ignore")
+
     level: str = "INFO"
     loki_enabled: bool = False
     loki_url: str = "http://localhost:3100/loki/api/v1/push"
@@ -56,6 +68,8 @@ class AnalyticsSettings(BaseSettings):
 
 
 class MomoSettings(BaseSettings):
+    """Legacy MoMo gateway settings kept for drain-only settlement during cutover."""
+
     model_config = SettingsConfigDict(extra="ignore")
 
     enabled: bool = False
@@ -70,10 +84,31 @@ class MomoSettings(BaseSettings):
     order_expire_minutes: int = 15
 
 
+class VietQrSettings(BaseSettings):
+    """VietQR.vn API access, its callback login and the receiving account."""
+
+    model_config = SettingsConfigDict(extra="ignore")
+
+    enabled: bool = False
+    # Sandbox by default; production is https://api.vietqr.org
+    endpoint: str = "https://dev.vietqr.org"
+    # Issued by VietQR.vn for calls we make to them.
+    username: str = ""
+    password: str = ""
+    # Chosen by us and given to VietQR.vn for calls they make to us.
+    callback_username: str = ""
+    callback_password: str = ""
+    # Receiving account, also used for the static QR on manual bank transfers.
+    bank_code: str = ""
+    bank_account: str = ""
+    account_name: str = ""
+
+
 DEMO_ECOMMERCE_PRICES: dict[str, int] = {
-    # Mirrors Nexa-FE packages/cms/.../ecommerce/data/ecommerceCatalogue.ts.
-    # Temporary until the live product/catalogue API exists; the server is the
-    # authority for what a shopper pays.
+    # Mirrors Nexa-FE packages/cms/.../ecommerce/data/ecommerceCatalogue.ts, used
+    # by the admin demo storefront. Public orders are priced from the site's own
+    # published product records; these prices apply only to a site that has no
+    # product records at all.
     "p-ly-gom": 320_000,
     "p-den-may": 680_000,
     "p-khay-go": 250_000,
@@ -96,7 +131,7 @@ class EcommerceSettings(BaseSettings):
 class Settings(BaseSettings):
     # Nested settings are overridable via the "__" delimiter, e.g.
     # STORAGE__ENDPOINT_URL, LOGGING__LEVEL.
-    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
 
     # Application
     app_name: str = "Nexa-Client-BE"
@@ -106,6 +141,10 @@ class Settings(BaseSettings):
     app_port: int = 8002
 
     rate_limit_storage_uri: str = "memory://"
+    # Comma-separated proxy IPs or CIDRs allowed to forward client IP headers.
+    trusted_proxies: str = ""
+    # Optional shared secret sent via X-Nexa-Proxy-Secret by Next Server Actions.
+    forwarded_ip_secret: str = ""
 
     # PocketBase (IDP)
     pocketbase_url: str = "https://your-pocketbase-instance.example.com"
@@ -147,11 +186,51 @@ class Settings(BaseSettings):
     # Analytics
     analytics: AnalyticsSettings = AnalyticsSettings()
 
-    # MoMo Payment Gateway
+    # Legacy MoMo payments (drain-only: webhook + reconciliation for pending orders)
     momo: MomoSettings = MomoSettings()
+
+    # VietQR.vn payments
+    vietqr: VietQrSettings = VietQrSettings()
 
     # Public ecommerce checkout pricing
     ecommerce: EcommerceSettings = EcommerceSettings()
+
+    @model_validator(mode="after")
+    def _validate_vietqr_settings(self) -> "Settings":
+        if not self.vietqr.enabled:
+            return self
+
+        for field_name in _VIETQR_REQUIRED_FIELDS:
+            value = getattr(self.vietqr, field_name, "").strip()
+            lowered = value.lower()
+            if value and any(marker in lowered for marker in _PLACEHOLDER_MARKERS):
+                raise ValueError(
+                    f"vietqr.{field_name} must not contain a placeholder value"
+                )
+
+        if self.app_env.strip().lower() == "production":
+            for field_name in _VIETQR_REQUIRED_FIELDS:
+                value = getattr(self.vietqr, field_name, "").strip()
+                if not value:
+                    raise ValueError(
+                        f"vietqr.{field_name} must be configured when vietqr.enabled is true in production"
+                    )
+            if len(self.vietqr.callback_password.strip()) < 16:
+                raise ValueError(
+                    "vietqr.callback_password must be at least 16 characters in production"
+                )
+            parsed = urlparse(self.vietqr.endpoint.strip())
+            hostname = (parsed.hostname or "").lower()
+            if (
+                parsed.scheme != "https"
+                or not hostname
+                or hostname == "dev.vietqr.org"
+                or hostname.endswith(".dev.vietqr.org")
+            ):
+                raise ValueError(
+                    "vietqr.endpoint must use a production HTTPS host (dev.vietqr.org is forbidden in production)"
+                )
+        return self
 
     @classmethod
     def settings_customise_sources(

@@ -7,6 +7,7 @@ from slowapi.errors import RateLimitExceeded
 
 from app.config import get_settings
 from app.infrastructure.logging import configure_logging, get_logger
+from app.infrastructure.vietqr import close_shared_vietqr_http_client
 from app.interface.exception_handlers import register_exception_handlers
 from app.interface.limiter import limiter
 from app.interface.middlewares.access_log import AccessLogMiddleware
@@ -15,6 +16,7 @@ from app.interface.middlewares.public_body_limit import PublicBodyLimitMiddlewar
 from app.interface.routes import router
 from app.interface.routes.public_order import public_order_router
 from app.interface.routes.webhooks_momo import momo_webhook_router
+from app.interface.routes.webhooks_vietqr import vietqr_webhook_router
 
 logger = get_logger("main")
 
@@ -129,6 +131,7 @@ async def lifespan(app: FastAPI):
             async with _application_lifespan(app):
                 yield
         finally:
+            await close_shared_vietqr_http_client()
             del app.state.pocketbase_http
 
 
@@ -155,3 +158,4 @@ app.add_middleware(
 app.include_router(router)
 app.include_router(public_order_router)
 app.include_router(momo_webhook_router)
+app.include_router(vietqr_webhook_router)
