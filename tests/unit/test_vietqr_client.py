@@ -118,3 +118,129 @@ async def test_network_errors_surface_as_gateway_errors() -> None:
 
     with pytest.raises(VietQrGatewayError):
         await create(make_client(handler))
+
+
+@pytest.mark.asyncio
+async def test_access_token_is_cached_and_refreshed_after_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.infrastructure.vietqr import client as vqr_mod
+
+    now = [1000.0]
+    monkeypatch.setattr(vqr_mod.time, "monotonic", lambda: now[0])
+
+    login_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal login_calls
+        if request.url.path == "/vqr/api/token_generate":
+            login_calls += 1
+            return httpx.Response(
+                200,
+                json={"access_token": f"tok-{login_calls}", "expires_in": 300},
+            )
+        return httpx.Response(200, json={"qrCode": "000201"})
+
+    client = make_client(handler)
+    await create(client)
+    await create(client)
+    assert login_calls == 1
+
+    # Advance past (300 - 30)s expiry margin -> triggers refresh.
+    now[0] += 275.0
+    await create(client)
+    assert login_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_cached_token_refreshes_once_on_401() -> None:
+    login_calls = 0
+    seen_auth: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal login_calls
+        if request.url.path == "/vqr/api/token_generate":
+            login_calls += 1
+            return httpx.Response(
+                200, json={"access_token": f"tok-{login_calls}", "expires_in": 300}
+            )
+        seen_auth.append(request.headers["authorization"])
+        if len(seen_auth) == 2:
+            return httpx.Response(401, json={"status": "FAILED", "message": "EXPIRED"})
+        return httpx.Response(200, json={"qrCode": "000201"})
+
+    client = make_client(handler)
+    await create(client)
+    await create(client)
+    assert login_calls == 2
+    assert seen_auth == ["Bearer tok-1", "Bearer tok-1", "Bearer tok-2"]
+
+
+@pytest.mark.asyncio
+async def test_create_qr_does_not_retry_on_read_timeout() -> None:
+    generate_attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal generate_attempts
+        if request.url.path == "/vqr/api/token_generate":
+            return httpx.Response(200, json={"access_token": "vqr-token"})
+        generate_attempts += 1
+        raise httpx.ReadTimeout("slow upstream", request=request)
+
+    with pytest.raises(VietQrGatewayError):
+        await create(make_client(handler))
+    assert generate_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_create_qr_retries_pre_send_connect_timeout_and_check_order_retries_read_timeout() -> (
+    None
+):
+    qr_attempts = 0
+
+    def qr_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal qr_attempts
+        if request.url.path == "/vqr/api/token_generate":
+            return httpx.Response(200, json={"access_token": "vqr-token"})
+        qr_attempts += 1
+        if qr_attempts == 1:
+            raise httpx.ConnectTimeout("connect timeout", request=request)
+        return httpx.Response(200, json={"qrCode": "000201"})
+
+    assert (await create(make_client(qr_handler)))["qrCode"] == "000201"
+    assert qr_attempts == 2
+
+    check_attempts = 0
+
+    def check_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal check_attempts
+        if request.url.path == "/vqr/api/token_generate":
+            return httpx.Response(200, json={"access_token": "vqr-token"})
+        check_attempts += 1
+        if check_attempts == 1:
+            raise httpx.ReadTimeout("read timeout", request=request)
+        return httpx.Response(200, json=[{"status": 1}])
+
+    assert await make_client(check_handler).check_order("NX1", "0852240768") == [
+        {"status": 1}
+    ]
+    assert check_attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_shared_http_client_reused_and_closed_cleanly() -> None:
+    from app.infrastructure.vietqr import (
+        close_shared_vietqr_http_client,
+        get_shared_vietqr_http_client,
+    )
+
+    c1 = get_shared_vietqr_http_client()
+    c2 = get_shared_vietqr_http_client()
+    assert c1 is c2
+    assert c1.timeout.connect == 5.0
+    assert c1.timeout.read == 15.0
+    await close_shared_vietqr_http_client()
+    assert c1.is_closed
+    c3 = get_shared_vietqr_http_client()
+    assert c3 is not c1
+    await close_shared_vietqr_http_client()

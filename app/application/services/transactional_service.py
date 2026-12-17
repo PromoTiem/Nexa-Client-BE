@@ -18,9 +18,23 @@ from app.application.services.order_policy import (
 )
 from app.config import get_settings
 from app.infrastructure.logging import get_logger
+from app.infrastructure.momo.client import MomoGatewayClient, MomoGatewayError
 from app.infrastructure.pocketbase.client import PocketBaseClient
 from app.infrastructure.pocketbase.filters import sanitize_filter_value
 from app.infrastructure.vietqr import VietQrClient, VietQrGatewayError
+from app.infrastructure.vietqr.client import CREDIT
+
+_VIETQR_CREDIT_TYPES = {CREDIT, "CREDIT"}
+
+
+def _coerce_numeric_amount(value: Any) -> Decimal | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return parsed if parsed.is_finite() else None
 
 
 def filter_value(value: str) -> str:
@@ -634,7 +648,7 @@ class TransactionalService:
         order = await pb.find_one_by_filter(
             "orders", f'order_id={filter_value(order_id)} && deleted_at=""', token=token
         )
-        if order.get("status") in {"paid", "fulfilled"}:
+        if order.get("status") in {"paid", "fulfilled", "cancelled"}:
             return await self.get_order(pb, token, order_id)
 
         payments = await self._order_children(pb, token, "payments", order_id)
@@ -661,11 +675,23 @@ class TransactionalService:
             )
             return await self.get_order(pb, token, order_id)
 
+        expected_amount = _coerce_numeric_amount(payment.get("amount"))
+
+        def _is_paid_credit(row: Any) -> bool:
+            if not isinstance(row, dict) or row.get("status") != 1:
+                return False
+            trans_type = str(row.get("transType") or "").strip().upper()
+            if trans_type not in _VIETQR_CREDIT_TYPES:
+                return False
+            row_amount = _coerce_numeric_amount(row.get("amount"))
+            return (
+                row_amount is not None
+                and expected_amount is not None
+                and row_amount >= expected_amount
+            )
+
         # VietQR status: 0 waiting, 1 paid, 2 expired.
-        paid = any(
-            row.get("status") == 1 and row.get("amount", 0) >= payment["amount"]
-            for row in found
-        )
+        paid = any(_is_paid_credit(row) for row in found)
         if paid:
             await pb.update_record(
                 "payments",
@@ -681,7 +707,9 @@ class TransactionalService:
                 token=token,
                 user_id=user_id,
             )
-        elif found and all(row.get("status") == 2 for row in found):
+        elif found and all(
+            isinstance(row, dict) and row.get("status") == 2 for row in found
+        ):
             await pb.update_record(
                 "payments",
                 payment["id"],
@@ -691,6 +719,108 @@ class TransactionalService:
             )
 
         return await self.get_order(pb, token, order_id)
+
+    @serialize_order
+    async def reconcile_momo_payment(
+        self,
+        pb: PocketBaseClient,
+        token: str,
+        order_id: str,
+        user_id: str | None = None,
+        momo_client: MomoGatewayClient | None = None,
+    ) -> dict[str, Any]:
+        """Drain-mode reconciliation for in-flight pending MoMo payments."""
+        order = await pb.find_one_by_filter(
+            "orders", f'order_id={filter_value(order_id)} && deleted_at=""', token=token
+        )
+        if order.get("status") in {"paid", "fulfilled", "cancelled"}:
+            return await self.get_order(pb, token, order_id)
+
+        payments = await self._order_children(pb, token, "payments", order_id)
+        momo_payment = next(
+            (
+                p
+                for p in payments
+                if (p.get("gateway") == "momo" or p.get("method") == "momo")
+                and p.get("status") == "pending"
+            ),
+            None,
+        )
+
+        if not momo_payment or not momo_payment.get("request_id"):
+            return await self.get_order(pb, token, order_id)
+
+        client = momo_client or MomoGatewayClient()
+        try:
+            query_res = await client.query_payment(
+                order_id=order_id,
+                request_id=momo_payment["request_id"],
+            )
+        except MomoGatewayError as exc:
+            logger.warning(
+                "MoMo status query failed during reconciliation",
+                extra={"order_id": order_id, "error": str(exc)},
+            )
+            return await self.get_order(pb, token, order_id)
+
+        if query_res.resultCode == 0:
+            payment_update: dict[str, Any] = {"status": "completed"}
+            if query_res.transId is not None:
+                payment_update["trans_id"] = str(query_res.transId)
+            await pb.update_record(
+                "payments",
+                momo_payment["id"],
+                payment_update,
+                token=token,
+                user_id=user_id,
+            )
+            await pb.update_record(
+                "orders",
+                order["id"],
+                {"status": "paid"},
+                token=token,
+                user_id=user_id,
+            )
+        elif query_res.resultCode in {1001, 1002, 1006}:
+            await pb.update_record(
+                "payments",
+                momo_payment["id"],
+                {"status": "failed"},
+                token=token,
+                user_id=user_id,
+            )
+
+        return await self.get_order(pb, token, order_id)
+
+    async def reconcile_order_payment(
+        self,
+        pb: PocketBaseClient,
+        token: str,
+        order_id: str,
+        user_id: str | None = None,
+        *,
+        payments: list[dict[str, Any]] | None = None,
+        vietqr_client: VietQrClient | None = None,
+        momo_client: MomoGatewayClient | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch order reconciliation to VietQR or drain-mode MoMo."""
+        order_payments = (
+            payments
+            if payments is not None
+            else await self._order_children(pb, token, "payments", order_id)
+        )
+        has_pending_momo = any(
+            (p.get("gateway") == "momo" or p.get("method") == "momo")
+            and p.get("status") == "pending"
+            for p in order_payments
+        )
+        if has_pending_momo:
+            return await self.reconcile_momo_payment(
+                pb, token, order_id, user_id, momo_client=momo_client
+            )
+        return await self.reconcile_vietqr_payment(
+            pb, token, order_id, user_id, vietqr_client=vietqr_client
+        )
 
     async def list_bookings(
         self,

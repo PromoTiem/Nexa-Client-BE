@@ -54,6 +54,7 @@ class PublicOrderResponse(BaseModel):
     order_id: str
     status: str = "pending"
     total: int
+    shipping_fee: int = 0
     currency: str = "VND"
     payment_method: str
     payment_id: str | None = None

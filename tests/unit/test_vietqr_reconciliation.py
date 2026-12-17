@@ -118,6 +118,8 @@ async def test_gateway_error_changes_nothing() -> None:
     "order_status,payments",
     [
         ("paid", [vietqr_payment()]),
+        ("fulfilled", [vietqr_payment()]),
+        ("cancelled", [vietqr_payment()]),
         ("pending", []),
         ("pending", [vietqr_payment(gateway="cod", method="cod", request_id="")]),
     ],
@@ -129,3 +131,87 @@ async def test_nothing_to_reconcile_skips_the_gateway(
     await reconcile(pb, payments, gateway)
     gateway.check_order.assert_not_called()
     pb.update_record.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "row,should_pay",
+    [
+        (
+            {"orderId": "NX1", "status": 1, "amount": "50000", "transType": "CREDIT"},
+            True,
+        ),
+        ({"orderId": "NX1", "status": 1, "amount": "50000", "transType": "C"}, True),
+        ({"orderId": "NX1", "status": 1, "amount": 50000, "transType": "D"}, False),
+        ({"orderId": "NX1", "status": 1, "amount": 50000, "transType": "DEBIT"}, False),
+        ({"orderId": "NX1", "status": 1, "amount": 50000}, False),
+        ({"orderId": "NX1", "status": 1, "amount": None, "transType": "C"}, False),
+        (
+            {"orderId": "NX1", "status": 1, "amount": "not-a-number", "transType": "C"},
+            False,
+        ),
+        ({"orderId": "NX1", "status": 1, "amount": True, "transType": "C"}, False),
+    ],
+)
+async def test_reconcile_validates_trans_type_and_safely_coerces_amount(
+    row: dict[str, Any], should_pay: bool
+) -> None:
+    pb = order_store()
+    gateway = AsyncMock(spec=VietQrClient)
+    gateway.check_order.return_value = [row]
+
+    await reconcile(pb, [vietqr_payment()], gateway)
+
+    if should_pay:
+        pb.update_record.assert_any_await(
+            "orders", "order_rec", {"status": "paid"}, token="token", user_id="user_1"
+        )
+    else:
+        pb.update_record.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_order_payment_dispatches_momo_drain_vs_vietqr() -> None:
+    from app.infrastructure.momo.dto import MomoQueryResponse
+
+    pb = order_store()
+    service = TransactionalService()
+    service.get_order = AsyncMock(return_value={"order_id": "ORD-1", "status": "paid"})
+
+    momo_payments = [
+        {
+            "id": "pay_momo",
+            "order_id": "ORD-1",
+            "gateway": "momo",
+            "method": "momo",
+            "status": "pending",
+            "request_id": "req_momo_1",
+        }
+    ]
+    service._order_children = AsyncMock(return_value=momo_payments)
+    momo_client = AsyncMock()
+    momo_client.query_payment.return_value = MomoQueryResponse(
+        partnerCode="MOMO",
+        orderId="ORD-1",
+        requestId="req_momo_1",
+        amount=50000,
+        transId=12345,
+        resultCode=0,
+        message="OK",
+    )
+    vietqr_client = AsyncMock(spec=VietQrClient)
+
+    await service.reconcile_order_payment(
+        pb,
+        "token",
+        "ORD-1",
+        "user_1",
+        payments=momo_payments,
+        vietqr_client=vietqr_client,
+        momo_client=momo_client,
+    )
+
+    momo_client.query_payment.assert_awaited_once_with(
+        order_id="ORD-1", request_id="req_momo_1"
+    )
+    vietqr_client.check_order.assert_not_called()

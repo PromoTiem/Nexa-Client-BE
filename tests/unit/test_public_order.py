@@ -75,6 +75,7 @@ def create_test_app(
     mock_vietqr: AsyncMock | None = None,
     vietqr: VietQrSettings | None = None,
     ecommerce: EcommerceSettings | None = None,
+    **extra_settings: object,
 ) -> FastAPI:
     app = FastAPI()
     register_exception_handlers(app)
@@ -86,6 +87,7 @@ def create_test_app(
         rate_limit_storage_uri="memory://",
         vietqr=vietqr or configured_vietqr(),
         ecommerce=ecommerce or test_ecommerce(),
+        **extra_settings,
     )
     get_limiter("memory://").storage.reset()
     return app
@@ -94,7 +96,15 @@ def create_test_app(
 @pytest.fixture
 def mock_pb() -> AsyncMock:
     pb = AsyncMock(spec=PocketBaseClient)
-    pb.create_record.return_value = {"id": "rec_test_123"}
+    pb.find_one_by_filter.return_value = {
+        "id": "site_rec_1",
+        "site_id": SITE_ID,
+        "config": {},
+    }
+    pb.create_record.return_value = {
+        "id": "rec_test_123",
+        "created_at": "2026-11-16T12:00:00Z",
+    }
     # No product records: these tests price from the configured demo catalogue.
     pb.list_records.return_value = {"items": [], "totalPages": 1}
     pb._static_token = "static-token"
@@ -771,3 +781,208 @@ async def test_main_app_has_public_order_route_registered(
     response = await client.post(f"/public/sites/{SITE_ID}/orders", json=payload)
     assert response.status_code == 201
     assert response.json()["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_momo_payment_method_rejected_in_drain_mode(mock_pb: AsyncMock) -> None:
+    app = create_test_app(mock_pb)
+    response = await place_order(app, one_item_order("momo"))
+    assert response.status_code == 422
+    assert "Unsupported payment method" in response.text
+    mock_pb.create_record.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "vietqr_cfg",
+    [
+        VietQrSettings(bank_code="", bank_account="0011002233"),
+        VietQrSettings(bank_code="970436", bank_account=""),
+    ],
+)
+async def test_bank_transfer_returns_503_before_writes_when_unconfigured(
+    mock_pb: AsyncMock, vietqr_cfg: VietQrSettings
+) -> None:
+    app = create_test_app(mock_pb, vietqr=vietqr_cfg)
+    response = await place_order(app, one_item_order("bank"))
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Bank transfer payments are not available"
+    mock_pb.create_record.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_payment_write_failure_after_create_qr_cancels_orphan_order(
+    mock_pb: AsyncMock,
+) -> None:
+    from fastapi import HTTPException
+
+    async def create_side_effect(collection: str, data: dict, **kwargs: object) -> dict:
+        if collection == "payments":
+            raise HTTPException(status_code=502, detail="PB payment write failed")
+        return {"id": "rec_order_orphan", "created_at": "2026-11-16T12:00:00Z"}
+
+    mock_pb.create_record.side_effect = create_side_effect
+    vietqr = vietqr_mock()
+    app = create_test_app(mock_pb, mock_vietqr=vietqr)
+
+    response = await place_order(app, one_item_order("vietqr"))
+
+    assert response.status_code == 502
+    vietqr.create_qr.assert_awaited_once()
+    mock_pb.update_record.assert_awaited_once_with(
+        "orders", "rec_order_orphan", {"status": "cancelled"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_response_includes_shipping_fee_created_at_and_canonical_bank_code(
+    mock_pb: AsyncMock,
+) -> None:
+    app = create_test_app(
+        mock_pb,
+        ecommerce=EcommerceSettings(
+            prices={"p-ly-gom": 320_000},
+            free_shipping_threshold=500_000,
+            shipping_fee=30_000,
+        ),
+    )
+    payload = {
+        "customer_name": "Contract Buyer",
+        "payment_method": "vietqr",
+        "total": 350_000,
+        "items": [{"property_id": "p-ly-gom", "quantity": 1, "unit_price": 320_000}],
+    }
+    response = await place_order(app, payload)
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["shipping_fee"] == 30_000
+    assert body["created_at"] == "2026-11-16T12:00:00Z"
+    assert body["bank_code"] == "MB"
+
+
+@pytest.mark.asyncio
+async def test_idempotency_key_replays_vietqr_order_and_rejects_conflict() -> None:
+    from tests.fake_pocketbase import FakePocketBase
+
+    pb = FakePocketBase(
+        sites=[
+            {"id": "s1", "site_id": SITE_ID, "config": {}},
+            {"id": "s2", "site_id": "site_other_999", "config": {}},
+        ],
+        properties=[],
+        orders=[],
+        order_items=[],
+        payments=[],
+    )
+    vietqr = vietqr_mock()
+    app = create_test_app(pb, mock_vietqr=vietqr)  # type: ignore[arg-type]
+    payload = one_item_order("vietqr")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        first = await client.post(
+            f"/public/sites/{SITE_ID}/orders",
+            json=payload,
+            headers={"Idempotency-Key": "checkout-key-1"},
+        )
+        replay = await client.post(
+            f"/public/sites/{SITE_ID}/orders",
+            json=payload,
+            headers={"Idempotency-Key": "checkout-key-1"},
+        )
+        conflict = await client.post(
+            f"/public/sites/{SITE_ID}/orders",
+            json={**payload, "customer_name": "Different Customer"},
+            headers={"Idempotency-Key": "checkout-key-1"},
+        )
+        other_site = await client.post(
+            "/public/sites/site_other_999/orders",
+            json=payload,
+            headers={"Idempotency-Key": "checkout-key-1"},
+        )
+
+    assert first.status_code == 201
+    assert replay.status_code == 201
+    assert replay.json() == first.json()
+    assert vietqr.create_qr.await_count == 2  # once for SITE_ID, once for other_site
+    assert conflict.status_code == 409
+    assert other_site.status_code == 201
+    assert other_site.json()["order_id"] != first.json()["order_id"]
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_honors_forwarded_ip_only_from_trusted_proxy_or_secret(
+    mock_pb: AsyncMock,
+) -> None:
+    # 1. Untrusted caller spoofing X-Forwarded-For is still rate-limited on peer IP.
+    untrusted_app = create_test_app(mock_pb)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=untrusted_app), base_url="http://test"
+    ) as client:
+        codes = [
+            (
+                await client.post(
+                    f"/public/sites/{SITE_ID}/orders",
+                    json=one_item_order("cod"),
+                    headers={"X-Forwarded-For": f"198.51.100.{i}"},
+                )
+            ).status_code
+            for i in range(6)
+        ]
+    assert codes[:5] == [201] * 5
+    assert codes[5] == 429
+
+    # 2. Trusted proxy (127.0.0.1) isolates rate-limit buckets per shopper IP.
+    trusted_app = create_test_app(mock_pb, trusted_proxies="127.0.0.1")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=trusted_app), base_url="http://test"
+    ) as client:
+        shopper_a = [
+            (
+                await client.post(
+                    f"/public/sites/{SITE_ID}/orders",
+                    json=one_item_order("cod"),
+                    headers={"X-Forwarded-For": "203.0.113.10"},
+                )
+            ).status_code
+            for _ in range(6)
+        ]
+        shopper_b = await client.post(
+            f"/public/sites/{SITE_ID}/orders",
+            json=one_item_order("cod"),
+            headers={"CF-Connecting-IP": "203.0.113.20"},
+        )
+    assert shopper_a[:5] == [201] * 5
+    assert shopper_a[5] == 429
+    assert shopper_b.status_code == 201
+
+    # 3. Verified server-action proxy secret also isolates buckets per shopper IP.
+    secret_app = create_test_app(mock_pb, forwarded_ip_secret="nexa-action-secret-99")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=secret_app), base_url="http://test"
+    ) as client:
+        shopper_c = [
+            (
+                await client.post(
+                    f"/public/sites/{SITE_ID}/orders",
+                    json=one_item_order("cod"),
+                    headers={
+                        "X-Nexa-Proxy-Secret": "nexa-action-secret-99",
+                        "X-Forwarded-For": "198.51.100.50",
+                    },
+                )
+            ).status_code
+            for _ in range(6)
+        ]
+        shopper_d = await client.post(
+            f"/public/sites/{SITE_ID}/orders",
+            json=one_item_order("cod"),
+            headers={
+                "X-Nexa-Proxy-Secret": "nexa-action-secret-99",
+                "X-Forwarded-For": "198.51.100.51",
+            },
+        )
+    assert shopper_c[:5] == [201] * 5
+    assert shopper_c[5] == 429
+    assert shopper_d.status_code == 201

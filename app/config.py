@@ -1,7 +1,8 @@
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlparse
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -10,9 +11,20 @@ from pydantic_settings import (
 )
 
 _CONFIG_FILE = Path(__file__).resolve().parent.parent / "config.yaml"
+_PLACEHOLDER_MARKERS = ("placeholder", "changeme", "example")
+_VIETQR_REQUIRED_FIELDS = (
+    "username",
+    "password",
+    "bank_code",
+    "bank_account",
+    "callback_username",
+    "callback_password",
+)
 
 
 class LoggingSettings(BaseSettings):
+    model_config = SettingsConfigDict(extra="ignore")
+
     level: str = "INFO"
     loki_enabled: bool = False
     loki_url: str = "http://localhost:3100/loki/api/v1/push"
@@ -53,6 +65,23 @@ class AnalyticsSettings(BaseSettings):
     retention_days: int | None = None  # None = forever
     daily_aggregation_enabled: bool = True
     daily_aggregation_hour: int = 2  # UTC hour to run daily aggregation (0-23)
+
+
+class MomoSettings(BaseSettings):
+    """Legacy MoMo gateway settings kept for drain-only settlement during cutover."""
+
+    model_config = SettingsConfigDict(extra="ignore")
+
+    enabled: bool = False
+    partner_code: str = ""
+    access_key: str = ""
+    secret_key: str = ""
+    public_key: str = ""
+    endpoint: str = "https://test-payment.momo.vn/v2/gateway/api/create"
+    query_endpoint: str = "https://test-payment.momo.vn/v2/gateway/api/query"
+    ipn_url: str = ""
+    redirect_url: str = ""
+    order_expire_minutes: int = 15
 
 
 class VietQrSettings(BaseSettings):
@@ -102,7 +131,7 @@ class EcommerceSettings(BaseSettings):
 class Settings(BaseSettings):
     # Nested settings are overridable via the "__" delimiter, e.g.
     # STORAGE__ENDPOINT_URL, LOGGING__LEVEL.
-    model_config = SettingsConfigDict(env_nested_delimiter="__")
+    model_config = SettingsConfigDict(env_nested_delimiter="__", extra="ignore")
 
     # Application
     app_name: str = "Nexa-Client-BE"
@@ -112,6 +141,10 @@ class Settings(BaseSettings):
     app_port: int = 8002
 
     rate_limit_storage_uri: str = "memory://"
+    # Comma-separated proxy IPs or CIDRs allowed to forward client IP headers.
+    trusted_proxies: str = ""
+    # Optional shared secret sent via X-Nexa-Proxy-Secret by Next Server Actions.
+    forwarded_ip_secret: str = ""
 
     # PocketBase (IDP)
     pocketbase_url: str = "https://your-pocketbase-instance.example.com"
@@ -153,11 +186,51 @@ class Settings(BaseSettings):
     # Analytics
     analytics: AnalyticsSettings = AnalyticsSettings()
 
+    # Legacy MoMo payments (drain-only: webhook + reconciliation for pending orders)
+    momo: MomoSettings = MomoSettings()
+
     # VietQR.vn payments
     vietqr: VietQrSettings = VietQrSettings()
 
     # Public ecommerce checkout pricing
     ecommerce: EcommerceSettings = EcommerceSettings()
+
+    @model_validator(mode="after")
+    def _validate_vietqr_settings(self) -> "Settings":
+        if not self.vietqr.enabled:
+            return self
+
+        for field_name in _VIETQR_REQUIRED_FIELDS:
+            value = getattr(self.vietqr, field_name, "").strip()
+            lowered = value.lower()
+            if value and any(marker in lowered for marker in _PLACEHOLDER_MARKERS):
+                raise ValueError(
+                    f"vietqr.{field_name} must not contain a placeholder value"
+                )
+
+        if self.app_env.strip().lower() == "production":
+            for field_name in _VIETQR_REQUIRED_FIELDS:
+                value = getattr(self.vietqr, field_name, "").strip()
+                if not value:
+                    raise ValueError(
+                        f"vietqr.{field_name} must be configured when vietqr.enabled is true in production"
+                    )
+            if len(self.vietqr.callback_password.strip()) < 16:
+                raise ValueError(
+                    "vietqr.callback_password must be at least 16 characters in production"
+                )
+            parsed = urlparse(self.vietqr.endpoint.strip())
+            hostname = (parsed.hostname or "").lower()
+            if (
+                parsed.scheme != "https"
+                or not hostname
+                or hostname == "dev.vietqr.org"
+                or hostname.endswith(".dev.vietqr.org")
+            ):
+                raise ValueError(
+                    "vietqr.endpoint must use a production HTTPS host (dev.vietqr.org is forbidden in production)"
+                )
+        return self
 
     @classmethod
     def settings_customise_sources(

@@ -90,3 +90,78 @@ def test_yaml_and_environment_precedence(monkeypatch, tmp_path):
     monkeypatch.setenv("APP_PORT", "9002")
     assert Settings().app_port == 9002
     assert Settings(app_port=9003).app_port == 9003
+
+
+def test_settings_ignores_unknown_yaml_keys_and_keeps_momo_drain_config(
+    monkeypatch, tmp_path
+):
+    config = tmp_path / "legacy.yaml"
+    config.write_text(
+        "app_port: 8002\n"
+        "legacy_removed_key: true\n"
+        "momo:\n"
+        "  enabled: false\n"
+        "  partner_code: MOMO_DRAIN\n"
+        "  secret_key: s3cret\n"
+    )
+    monkeypatch.setattr(app.config, "_CONFIG_FILE", config)
+    settings = Settings()
+    assert settings.momo.enabled is False
+    assert settings.momo.partner_code == "MOMO_DRAIN"
+    assert settings.momo.secret_key == "s3cret"
+
+
+def _valid_prod_vietqr(**overrides):
+    data = {
+        "enabled": True,
+        "endpoint": "https://api.vietqr.org",
+        "username": "nexa-prod-user",
+        "password": "prod-vietqr-api-password",
+        "callback_username": "nexa-cb-user",
+        "callback_password": "a-very-strong-callback-secret-32",
+        "bank_code": "MB",
+        "bank_account": "0852240768",
+        "account_name": "NEXA CORP",
+    }
+    data.update(overrides)
+    return app.config.VietQrSettings(**data)
+
+
+def test_production_vietqr_accepts_valid_hardened_settings():
+    settings = Settings(app_env="production", vietqr=_valid_prod_vietqr())
+    assert settings.vietqr.enabled is True
+    assert settings.vietqr.endpoint == "https://api.vietqr.org"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"username": ""},
+        {"password": ""},
+        {"bank_code": ""},
+        {"bank_account": ""},
+        {"callback_username": ""},
+        {"callback_password": ""},
+        {"callback_password": "too-short-15chr"},
+        {"endpoint": "https://dev.vietqr.org"},
+        {"endpoint": "http://api.vietqr.org"},
+        {"username": "placeholder-user"},
+        {"password": "changeme-now-12345"},
+        {"callback_password": "example-callback-secret-123456"},
+    ],
+)
+def test_production_vietqr_rejects_weak_missing_placeholder_or_dev_endpoint(overrides):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        Settings(app_env="production", vietqr=_valid_prod_vietqr(**overrides))
+
+
+def test_development_vietqr_rejects_placeholder_values():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        Settings(
+            app_env="development",
+            vietqr=app.config.VietQrSettings(enabled=True, password="changeme"),
+        )

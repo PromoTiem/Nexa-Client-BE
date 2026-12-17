@@ -226,7 +226,13 @@ def vietqr_client() -> AsyncMock:
 
 
 async def test_callback_is_what_the_poll_reads() -> None:
-    pb = FakePocketBase(orders=[], order_items=[], payments=[], properties=[])
+    pb = FakePocketBase(
+        sites=[{"id": "rec_site_alpha", "site_id": SITE_ID, "config": {}}],
+        orders=[],
+        order_items=[],
+        payments=[],
+        properties=[],
+    )
     gateway = vietqr_client()
     app = build_app(pb, gateway)
     order_id = await _vietqr_checkout(pb, app)
@@ -244,6 +250,7 @@ async def test_callback_is_what_the_poll_reads() -> None:
             "/public/webhooks/vietqr/bank/api/transaction-sync",
             headers={"Authorization": f"Bearer {login.json()['access_token']}"},
             json={
+                "bankaccount": "0852240768",
                 "orderId": gateway.create_qr.await_args.kwargs["order_code"],
                 "amount": 720_000,
                 "transType": "C",
